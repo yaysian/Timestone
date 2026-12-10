@@ -2211,13 +2211,19 @@ static bool WaitForPredictionBudgetFrame(int32_t frame)
     return false;
 }
 
-// sAction's step (+0xD8) from which frames are checked for a rollback.
-static bool IsPastIntroStep()
+// sAction's step (+0xD8): 2 and on is past the intro.
+static int GetActionStep()
 {
     typedef uint64_t(__fastcall* GetAction_t)();
     static GetAction_t getAction = (GetAction_t)_addr(0x140001A90);
     const uint64_t action = getAction();
-    return (action ? *(int*)(action + 0xD8) : 0) >= 2;
+    return action ? *(int*)(action + 0xD8) : 0;
+}
+
+// sAction's step from which frames are checked for a rollback.
+static bool IsPastIntroStep()
+{
+    return GetActionStep() >= 2;
 }
 
 // The earliest frame in [checkStart, checkEnd) that was played on input the
@@ -2249,9 +2255,33 @@ static int32_t FindEarliestConflict(int32_t checkStart, int32_t checkEnd)
     return -1;
 }
 
+// A rollback as deep as the window: one line each, to find where they come
+// from (a player log at 45 ms ping had 4 to 14 a game, which that ping cannot
+// explain). At most kRollbackLimitLogsPerGame a game.
+static constexpr uint32_t kRollbackLimitLogsPerGame = 20;
+
+static void LogRollbackAtLimit(int32_t earliestConflict, const char* where)
+{
+    const GameNetStats& s = g_gameNetStats;
+    if (s.atLimit > kRollbackLimitLogsPerGame) return;
+    const uint32_t idx = (uint32_t)earliestConflict % RING_SIZE;
+    const bool confirmed = IsFrameConfirmed(earliestConflict);
+    HookLog("Netplay: rollback at the %d-frame limit (%s) | frame %d replays from %d "
+            "(depth %d) | conflict frame %s, used 0x%08X, received 0x%08X | their newest %d "
+            "(%d behind) | action step %d, battle synchronized %d, game frame %u, waits so far %u "
+            "| %u of %u this game\n",
+            g_rollbackFrames, where, g_netFrameCount, earliestConflict,
+            g_netFrameCount - earliestConflict,
+            confirmed ? "confirmed" : "a replaced suggestion",
+            g_usedRemoteInput[idx], confirmed ? g_receivedInput[idx] : 0u,
+            g_lastRemoteFrame, g_netFrameCount - g_lastRemoteFrame,
+            GetActionStep(), FrameStepper_IsBattleSynchronized() ? 1 : 0,
+            s.frames, s.waits, s.atLimit, kRollbackLimitLogsPerGame);
+}
+
 // Asks for the frames from `earliestConflict` to the current one to be played
 // again, on the opponent's input where it has come.
-static void RequestCorrection(int32_t earliestConflict)
+static void RequestCorrection(int32_t earliestConflict, const char* where)
 {
     // Patch snapshots with confirmed remote input where available.
     for (int32_t f = earliestConflict; f < g_netFrameCount; f++)
@@ -2266,6 +2296,8 @@ static void RequestCorrection(int32_t earliestConflict)
     }
 
     RecordRollbackDepth(g_netFrameCount - earliestConflict);
+    if (g_netFrameCount - earliestConflict >= g_rollbackFrames)
+        LogRollbackAtLimit(earliestConflict, where);
     Rollback_RequestReSimulate(earliestConflict, g_netFrameCount);
 }
 
@@ -2365,7 +2397,7 @@ extern "C" void Controller_OnFrameStart()
                     }
                 }
 
-                RequestCorrection(earliestConflict);
+                RequestCorrection(earliestConflict, "at the decision");
             }
             else
             {
@@ -2463,7 +2495,7 @@ extern "C" void Controller_ResolveInputAtFrameStart()
         if (checkStart < 0) checkStart = 0;
         const int32_t conflict = FindEarliestConflict(checkStart, g_netFrameCount);
         if (conflict >= 0) {
-            RequestCorrection(conflict);
+            RequestCorrection(conflict, "at frame start");
             // Plays the frames again and takes this frame's snapshot anew.
             corrected = Rollback_CorrectAtFrameStart();
             if (corrected) ++g_gameNetStats.correctionsAtFrameStart;
