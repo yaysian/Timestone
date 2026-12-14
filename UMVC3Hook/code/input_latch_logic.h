@@ -24,6 +24,34 @@ constexpr T Report(T previous, T anyDown, T current)
     return static_cast<T>((~previous & anyDown) | (previous & current));
 }
 
+// XInput D-pad bits (up, down, left, right). The D-pad is one lever, not
+// four buttons: a direction tapped on the way to another is not a separate
+// press. OR-ing the window into the read state showed directions that were
+// never held together, e.g. raw Right shown as Up+Right after a lever passed
+// through Up (a jump that was never input; 0.6.100 logs: 58 players).
+constexpr uint16_t DpadMask = 0x000F;
+
+// The D-pad state shown to the game. A direction held at the read is shown
+// exactly as read, never combined with a latched one. With the lever at
+// neutral, a tap between two reads is still kept, but only when it was a
+// single direction: two directions in one window can't tell a diagonal from
+// a lever sweep, so neither is invented.
+constexpr uint16_t ReportDpad(uint16_t previous, uint16_t anyDown, uint16_t current)
+{
+    const uint16_t held = current & DpadMask;
+    if (held) return held;
+    const uint16_t tapped = anyDown & ~previous & DpadMask;
+    return (tapped & (tapped - 1)) ? 0 : tapped;
+}
+
+// XInput buttons: Report for the face, shoulder and menu buttons, ReportDpad
+// for the D-pad nibble.
+constexpr uint16_t ReportXButtons(uint16_t previous, uint16_t anyDown, uint16_t current)
+{
+    return static_cast<uint16_t>((Report<uint16_t>(previous, anyDown, current) & ~DpadMask) |
+                                 ReportDpad(previous, anyDown, current));
+}
+
 // The inputs Report keeps down though they were let go and pressed again
 // inside the window (allDown: down at every moment of it).
 template<typename T>

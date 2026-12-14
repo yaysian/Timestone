@@ -460,7 +460,7 @@ void InputLatch_XInput(uint64_t slotBase, XInputState* state)
         const XWindow window = Unpack(Merge(sampled, state->wButtons, state->bLeftTrigger,
                                             state->bRightTrigger));
         const uint8_t threshold = *reinterpret_cast<const uint8_t*>(slotBase + SlotTriggerThreshold);
-        const uint16_t buttons = Report<uint16_t>(slot.buttons, window.anyDown, state->wButtons);
+        const uint16_t buttons = ReportXButtons(slot.buttons, window.anyDown, state->wButtons);
         const uint8_t left = ReportTrigger(slot.left, state->bLeftTrigger, window.maxLeft, threshold);
         const uint8_t right = ReportTrigger(slot.right, state->bRightTrigger, window.maxRight, threshold);
         // Let go and pressed again since the last read: kept down, and counted.

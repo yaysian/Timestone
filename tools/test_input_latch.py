@@ -26,7 +26,7 @@ struct XPad {
         window = Sample(now, 0, 0);
         if (first) { first = false; return shown = now; }
         XWindow w = Unpack(Merge(sampled, now, 0, 0));
-        return shown = Report<uint16_t>(shown, w.anyDown, now);
+        return shown = ReportXButtons(shown, w.anyDown, now);
     }
 };
 
@@ -63,6 +63,31 @@ int main() {
     // Without any pulse the read state is reported unchanged.
     assert(pad.Read({0x4000}, 0x4000) == 0x4000);
     assert(pad.Read({0x4000, 0x4000}, 0) == 0);
+
+    // D-pad (Up 1, Down 2, Left 4, Right 8): never a direction that wasn't held.
+    {
+        XPad d; d.Read({}, 0);
+        // Up released into Right before the read: Right, not Up+Right (8 -> 9).
+        assert(d.Read({0x1, 0x9, 0x8}, 0x8) == 0x8);
+        assert(d.Read({}, 0) == 0);
+        // Up tapped then Right held: still Right only.
+        assert(d.Read({0x1, 0, 0x8}, 0x8) == 0x8);
+        // Lever passing Down on the way back up from a held Up (super-jump report).
+        assert(d.Read({0x1}, 0x1) == 0x1);
+        assert(d.Read({0x2, 0x1}, 0x1) == 0x1);
+        assert(d.Read({0x1, 0}, 0) == 0);
+        // A single-direction tap between reads is still kept for one frame.
+        assert(d.Read({0x4, 0}, 0) == 0x4);
+        assert(d.Read({}, 0) == 0);
+        // Two directions tapped in one window at neutral: neither is invented.
+        assert(d.Read({0x1, 0x8, 0}, 0) == 0);
+        // A real diagonal held at the read is shown as read.
+        assert(d.Read({0x8, 0x9}, 0x9) == 0x9);
+        // Buttons still latch next to a held direction.
+        assert(d.Read({0x1008, 0x0008}, 0x0008) == 0x1008);
+    }
+    static_assert(ReportDpad(0, 0x9, 0x8) == 0x8 && ReportDpad(0, 0x5, 0) == 0 &&
+                  ReportDpad(0, 0x2, 0) == 0x2 && ReportDpad(0x1, 0x3, 0) == 0x2);
 
     // Triggers are digital above the slot threshold.
     assert(ReportTrigger(0, 0, 200, 30) == 200);     // pulled and let go

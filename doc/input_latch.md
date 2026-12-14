@@ -38,6 +38,14 @@ hold" counts what the rule now absorbs. Not covered: a bounce at a release
 (a blip down after letting go is kept as a tap), and reads a few ms apart on
 catch-up frames, which see a bounce as two presses with or without a latch.
 
+The XInput D-pad is the exception (`ReportDpad`). A direction held at the
+read is shown exactly as read, never OR-ed with a direction from earlier in
+the window: the old rule showed raw Right as Up+Right after the lever passed
+through Up, a jump that was never input (0.6.100 logs: `unsampled diagonals
+shown` on 59 players, the accidental super-jump reports). At neutral, a tap
+between reads is still kept if it was one direction; two directions in one
+window are dropped rather than guessed.
+
 Applied to: XInput buttons including the D-pad, XInput triggers (digital at
 the slot threshold `slot+0x1D`), DirectInput buttons 0..31, and keyboard keys.
 Not applied to analog sticks or the DirectInput POV hat: those are still the
