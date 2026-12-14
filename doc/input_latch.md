@@ -48,10 +48,13 @@ Now:
   consecutive samples (`DpadTapSamples`, about 3 ms). Overshoot and sweeps
   past a direction are shorter.
 - The read state is shown as read, never OR-ed with a tapped direction.
-- At neutral, one tapped direction is shown for a frame.
-- A tap that reverses the previous frame's direction on one axis (Down to Up
-  for a super jump, Right to Left for a block) replaces that axis for this
-  frame; the read state follows on the next one.
+- Each axis (up/down, left/right) is decided on its own. A tap is shown if
+  the read holds the opposite direction on its axis (Down tapped, Up at the
+  read: Down now, Up next frame, so a fast super jump reads 2 then 8), if
+  the previous frame showed the opposite (Down, then Up tapped and let go),
+  or if the read is neutral. A tap on an axis the read doesn't hold, while
+  the read holds the other axis (a lever passing Up on its way to Right), is
+  dropped.
 
 Applied to: XInput buttons including the D-pad, XInput triggers (digital at
 the slot threshold `slot+0x1D`), DirectInput buttons 0..31, and keyboard keys.

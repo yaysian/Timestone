@@ -98,8 +98,21 @@ int main() {
         assert(d.Read({0x4, 0x4, 0x4, 0}, 0) == 0x4);
         assert(d.Read({}, 0) == 0);
         assert(d.Read({0x4, 0x4, 0}, 0) == 0);
-        // Two directions tapped in one window at neutral, no reversal: neither.
-        assert(d.Read({0x1, 0x1, 0x1, 0x8, 0x8, 0x8, 0}, 0) == 0);
+        // Up and Right tapped at neutral (a quick forward jump): both.
+        assert(d.Read({0x9, 0x9, 0x9, 0x9, 0}, 0) == 0x9);
+        assert(d.Read({}, 0) == 0);
+        // Super jump from neutral: Down for 4 ms, Up at the read. Down is
+        // shown this frame and Up the next, so the game reads 2 then 8.
+        assert(d.Read({0x2, 0x2, 0x2, 0x2, 0, 0x1}, 0x1) == 0x2);
+        assert(d.Read({0x1}, 0x1) == 0x1);
+        assert(d.Read({0}, 0) == 0);
+        // Down-Left first, Up-Right at the read: Down-Left, then Up-Right.
+        assert(d.Read({0x6, 0x6, 0x6, 0x6, 0x9}, 0x9) == 0x6);
+        assert(d.Read({0x9}, 0x9) == 0x9);
+        assert(d.Read({0}, 0) == 0);
+        // Up for only 2 ms before the read lands on Right: Right.
+        assert(d.Read({0x1, 0x1, 0x8}, 0x8) == 0x8);
+        assert(d.Read({0}, 0) == 0);
         // Block: Right held, Left for 4 ms, back to Right: Left this frame.
         assert(d.Read({0x8}, 0x8) == 0x8);
         assert(d.Read({0x4, 0x4, 0x4, 0x4, 0x8}, 0x8) == 0x4);
@@ -109,7 +122,8 @@ int main() {
         // Buttons still latch next to a held direction.
         assert(d.Read({0x1009, 0x0008}, 0x0008) == 0x1008);
     }
-    static_assert(ReportDpad(0, 0x1, 0x8) == 0x8 && ReportDpad(0, 0x5, 0) == 0 &&
+    static_assert(ReportDpad(0, 0x1, 0x8) == 0x8 && ReportDpad(0, 0x5, 0) == 0x5 &&
+                  ReportDpad(0, 0x3, 0) == 0 && ReportDpad(0, 0x2, 0x1) == 0x2 &&
                   ReportDpad(0, 0x2, 0) == 0x2 && ReportDpad(0x2, 0x1, 0x2) == 0x1 &&
                   ReportDpad(0x1, 0x2, 0x1) == 0x2 && ReportDpad(0x1, 0, 0x1) == 0x1);
 

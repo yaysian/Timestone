@@ -60,23 +60,29 @@ struct DpadRuns {
 
 // The D-pad state shown to the game, from what it was shown last frame, the
 // directions tapped (held DpadTapSamples or longer) since then, and the state
-// at this read.
-//   - Neutral at the read: one tapped direction is shown for a frame.
-//   - Otherwise the read state is shown, except that a tap reversing the
-//     previous frame's direction on one axis (Down -> Up for a super jump,
-//     Right -> Left for a block) replaces that axis for this frame; the read
-//     state follows on the next frame.
-// A tapped direction is never OR-ed into a different held one.
+// at this read. Each axis (up/down, left/right) is decided on its own; a tap
+// counts on an axis only if it is the one direction tapped there.
+//   - The read holds the opposite of the tap (Down tapped, Up at the read):
+//     the tap came first, so it is shown this frame and the read state on
+//     the next. This is what keeps a fast Down -> Up a super jump.
+//   - Last frame showed the opposite (Down, then Up tapped and let go): the
+//     tap is shown.
+//   - The read is neutral on both axes: the tap is shown.
+//   - Otherwise (the read holds the other axis, e.g. a lever passing through
+//     Up on its way to Right) the tap is dropped and the read is shown.
+// A tapped direction is never OR-ed into the same axis as a held one.
 constexpr uint16_t ReportDpad(uint16_t previous, uint16_t tapped, uint16_t current)
 {
     const uint16_t held = current & DpadMask;
     const uint16_t taps = tapped & ~previous & ~current & DpadMask;
-    if (!held && taps && !(taps & (taps - 1))) return taps;
     uint16_t shown = held;
     for (const uint16_t axis : {DpadUpDown, DpadLeftRight}) {
-        const uint16_t t = taps & axis, p = previous & axis;
-        if (t && p && !(t & (t - 1)) && !(t & p))
+        const uint16_t t = taps & axis;
+        if (!t || (t & (t - 1))) continue;
+        if (held & axis)
             shown = static_cast<uint16_t>((shown & ~axis) | t);
+        else if ((previous & axis) || !held)
+            shown |= t;
     }
     return shown;
 }
