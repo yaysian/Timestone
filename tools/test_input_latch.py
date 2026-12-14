@@ -15,18 +15,25 @@ HARNESS = r'''
 #include "input_latch_logic.h"
 using namespace InputLatchLogic;
 
-// One XInput frame: the poller's samples, then the game's read.
+// One XInput frame: the poller's samples (1 ms apart), then the game's read.
 struct XPad {
     uint64_t window = EmptyWindow;
+    DpadRuns runs;
+    uint16_t tapped = 0;
     uint16_t shown = 0;
     bool first = true;
     uint16_t Read(std::initializer_list<uint16_t> between, uint16_t now) {
-        for (uint16_t b : between) window = Merge(window, b, 0, 0);
+        for (uint16_t b : between) {
+            window = Merge(window, b, 0, 0);
+            tapped |= runs.Sample(b);
+        }
         uint64_t sampled = window;
         window = Sample(now, 0, 0);
+        const uint16_t taps = tapped;
+        tapped = 0;
         if (first) { first = false; return shown = now; }
         XWindow w = Unpack(Merge(sampled, now, 0, 0));
-        return shown = ReportXButtons(shown, w.anyDown, now);
+        return shown = ReportXButtons(shown, w.anyDown, taps, now);
     }
 };
 
@@ -64,30 +71,47 @@ int main() {
     assert(pad.Read({0x4000}, 0x4000) == 0x4000);
     assert(pad.Read({0x4000, 0x4000}, 0) == 0);
 
-    // D-pad (Up 1, Down 2, Left 4, Right 8): never a direction that wasn't held.
+    // D-pad (Up 1, Down 2, Left 4, Right 8): never a direction that wasn't held,
+    // and a tap counts only after DpadTapSamples (3) samples.
     {
         XPad d; d.Read({}, 0);
-        // Up released into Right before the read: Right, not Up+Right (8 -> 9).
-        assert(d.Read({0x1, 0x9, 0x8}, 0x8) == 0x8);
-        assert(d.Read({}, 0) == 0);
-        // Up tapped then Right held: still Right only.
-        assert(d.Read({0x1, 0, 0x8}, 0x8) == 0x8);
-        // Lever passing Down on the way back up from a held Up (super-jump report).
+        // Lever through Up into Right before the read: Right, not Up+Right (8 -> 9).
+        assert(d.Read({0x1, 0x1, 0x1, 0x1, 0x9, 0x8, 0x8}, 0x8) == 0x8);
+        assert(d.Read({0x8}, 0) == 0);
+        // Up held, spring overshoot into Down for 1 ms, back to Up: still Up.
         assert(d.Read({0x1}, 0x1) == 0x1);
-        assert(d.Read({0x2, 0x1}, 0x1) == 0x1);
-        assert(d.Read({0x1, 0}, 0) == 0);
-        // A single-direction tap between reads is still kept for one frame.
-        assert(d.Read({0x4, 0}, 0) == 0x4);
+        assert(d.Read({0x1, 0, 0x2, 0x1, 0x1}, 0x1) == 0x1);
+        // Up let go, overshoot into Down for 2 ms, settles at neutral: no Down
+        // frame, so the next Up is not a super jump.
+        assert(d.Read({0, 0x2, 0x2, 0, 0}, 0) == 0);
+        // Super jump: Down, then Up for 4 ms released before the read, Down
+        // again at the read: Up is shown this frame, Down the next.
+        assert(d.Read({0x2, 0x2}, 0x2) == 0x2);
+        assert(d.Read({0x2, 0, 0x1, 0x1, 0x1, 0x1, 0, 0x2}, 0x2) == 0x1);
+        assert(d.Read({0x2}, 0x2) == 0x2);
+        // From Down-Left (crouch block), Up for 8 ms then back: Up+Left.
+        assert(d.Read({0x6}, 0x6) == 0x6);
+        assert(d.Read({0x6, 0x4, 0x1, 0x1, 0x1, 0x1, 0x1, 0x1, 0x1, 0x1, 0x4}, 0x6) == 0x5);
+        assert(d.Read({0x6}, 0x6) == 0x6);
+        assert(d.Read({0}, 0) == 0);
+        // Single-direction tap at neutral: kept if held 3 ms, dropped if 1-2 ms.
+        assert(d.Read({0x4, 0x4, 0x4, 0}, 0) == 0x4);
         assert(d.Read({}, 0) == 0);
-        // Two directions tapped in one window at neutral: neither is invented.
-        assert(d.Read({0x1, 0x8, 0}, 0) == 0);
+        assert(d.Read({0x4, 0x4, 0}, 0) == 0);
+        // Two directions tapped in one window at neutral, no reversal: neither.
+        assert(d.Read({0x1, 0x1, 0x1, 0x8, 0x8, 0x8, 0}, 0) == 0);
+        // Block: Right held, Left for 4 ms, back to Right: Left this frame.
+        assert(d.Read({0x8}, 0x8) == 0x8);
+        assert(d.Read({0x4, 0x4, 0x4, 0x4, 0x8}, 0x8) == 0x4);
+        assert(d.Read({0x8}, 0x8) == 0x8);
         // A real diagonal held at the read is shown as read.
         assert(d.Read({0x8, 0x9}, 0x9) == 0x9);
         // Buttons still latch next to a held direction.
-        assert(d.Read({0x1008, 0x0008}, 0x0008) == 0x1008);
+        assert(d.Read({0x1009, 0x0008}, 0x0008) == 0x1008);
     }
-    static_assert(ReportDpad(0, 0x9, 0x8) == 0x8 && ReportDpad(0, 0x5, 0) == 0 &&
-                  ReportDpad(0, 0x2, 0) == 0x2 && ReportDpad(0x1, 0x3, 0) == 0x2);
+    static_assert(ReportDpad(0, 0x1, 0x8) == 0x8 && ReportDpad(0, 0x5, 0) == 0 &&
+                  ReportDpad(0, 0x2, 0) == 0x2 && ReportDpad(0x2, 0x1, 0x2) == 0x1 &&
+                  ReportDpad(0x1, 0x2, 0x1) == 0x2 && ReportDpad(0x1, 0, 0x1) == 0x1);
 
     // Triggers are digital above the slot threshold.
     assert(ReportTrigger(0, 0, 200, 30) == 200);     // pulled and let go

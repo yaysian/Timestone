@@ -38,13 +38,20 @@ hold" counts what the rule now absorbs. Not covered: a bounce at a release
 (a blip down after letting go is kept as a tap), and reads a few ms apart on
 catch-up frames, which see a bounce as two presses with or without a latch.
 
-The XInput D-pad is the exception (`ReportDpad`). A direction held at the
-read is shown exactly as read, never OR-ed with a direction from earlier in
-the window: the old rule showed raw Right as Up+Right after the lever passed
-through Up, a jump that was never input (0.6.100 logs: `unsampled diagonals
-shown` on 59 players, the accidental super-jump reports). At neutral, a tap
-between reads is still kept if it was one direction; two directions in one
-window are dropped rather than guessed.
+The XInput D-pad is the exception (`ReportDpad`). The old rule OR-ed every
+direction seen in the window into the read state, so raw Right was shown as
+Up+Right after the lever passed through Up (a jump that was never input;
+0.6.100 logs: `unsampled diagonals shown` on 59 players), and a lever
+springing back through Down after Up was let go could read as a super jump.
+Now:
+- A direction counts as tapped only once the poller saw it held for 3
+  consecutive samples (`DpadTapSamples`, about 3 ms). Overshoot and sweeps
+  past a direction are shorter.
+- The read state is shown as read, never OR-ed with a tapped direction.
+- At neutral, one tapped direction is shown for a frame.
+- A tap that reverses the previous frame's direction on one axis (Down to Up
+  for a super jump, Right to Left for a block) replaces that axis for this
+  frame; the read state follows on the next one.
 
 Applied to: XInput buttons including the D-pad, XInput triggers (digital at
 the slot threshold `slot+0x1D`), DirectInput buttons 0..31, and keyboard keys.
