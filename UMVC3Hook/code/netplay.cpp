@@ -1779,8 +1779,24 @@ void Netplay_FormatLinkLog(char* out, size_t size)
     if (relayEstimate >= 0) append(" relay-est=%.0f ms", relayEstimate);
 }
 
+// Netplay_Shutdown can be called from two threads at once: the game thread
+// ends the session (FrameStepper_EndNetplaySession, e.g. after "Connection to
+// opponent has been lost") while the window thread closes the game
+// (WndProc -> PrepareForGameExit -> CleanupNetworkOnExit). Both then
+// destroyed the same ENet host: crash in enet_host_destroy reading the freed
+// host (lobby test log, 2026-12-14). The second caller now waits for the
+// first and finds nothing left to tear down.
+static SRWLOCK g_shutdownLock = SRWLOCK_INIT;
+
 void Netplay_Shutdown()
 {
+    AcquireSRWLockExclusive(&g_shutdownLock);
+    if (!g_serviceThread && !g_host && !g_peer && !g_active && !g_csInitialized &&
+        !g_spectatorSession) {
+        ReleaseSRWLockExclusive(&g_shutdownLock);
+        HookLog("Netplay: Shutdown skipped (already shut down)\n");
+        return;
+    }
     HookLog("Netplay: Shutting down...\n");
     if (Netplay_IsActive())
         Netplay_SendPlayerDisconnect(250);
@@ -1840,4 +1856,5 @@ void Netplay_Shutdown()
     }
 
     HookLog("Netplay: Shutdown complete\n");
+    ReleaseSRWLockExclusive(&g_shutdownLock);
 }
