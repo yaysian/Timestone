@@ -68,6 +68,8 @@ struct DpadRuns {
 //   - Last frame showed the opposite (Down, then Up tapped and let go): the
 //     tap is shown.
 //   - The read is neutral on both axes: the tap is shown.
+//   - The read holds the same direction as last frame (Left, Up tapped,
+//     back to Left): the tap was a deliberate excursion, shown with it.
 //   - Otherwise (the read holds the other axis, e.g. a lever passing through
 //     Up on its way to Right) the tap is dropped and the read is shown.
 // A tapped direction is never OR-ed into the same axis as a held one.
@@ -81,7 +83,7 @@ constexpr uint16_t ReportDpad(uint16_t previous, uint16_t tapped, uint16_t curre
         if (!t || (t & (t - 1))) continue;
         if (held & axis)
             shown = static_cast<uint16_t>((shown & ~axis) | t);
-        else if ((previous & axis) || !held)
+        else if ((previous & axis) || !held || (previous & DpadMask) == held)
             shown |= t;
     }
     return shown;

@@ -52,7 +52,8 @@ Now:
   the read holds the opposite direction on its axis (Down tapped, Up at the
   read: Down now, Up next frame, so a fast super jump reads 2 then 8), if
   the previous frame showed the opposite (Down, then Up tapped and let go),
-  or if the read is neutral. A tap on an axis the read doesn't hold, while
+  if the read is neutral, or if the read holds the same direction as the
+  previous frame (Left, Up tapped, back to Left: Up+Left). A tap on an axis the read doesn't hold, while
   the read holds the other axis (a lever passing Up on its way to Right), is
   dropped.
 
