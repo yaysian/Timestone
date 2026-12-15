@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <initializer_list>
 
 // Pure window arithmetic for input_latch.cpp, kept free of Windows types so
 // tools/test_input_latch.py can compile it natively.
@@ -101,6 +102,85 @@ constexpr StickTaps MissedStick(uint32_t before, uint32_t previous, uint32_t any
 {
     const uint32_t missed = anyDown & ~previous & ~current & StickBits;
     return {missed, missed & OppositeStick(before | previous | anyDown)};
+}
+
+// XInput D-pad bits (up, down, left, right). The D-pad is one lever, not
+// four buttons: a direction passed through on the way to another is not a
+// separate press. OR-ing the window into the read state showed directions that
+// were never held together, e.g. raw Right shown as Up+Right after a lever
+// passed through Up (a jump never input; 0.6.100 logs: 58 players), and a
+// lever springing back through Down after Up was let go read as a super jump.
+constexpr uint16_t DpadMask = 0x000F;
+constexpr uint16_t DpadUpDown = 0x0003, DpadLeftRight = 0x000C;
+
+// A direction counts as tapped between two reads only once it was held for
+// this many consecutive poller samples (1 ms apart). Spring overshoot and a
+// lever sweeping past a direction last a sample or two; deliberate taps that
+// were dropped in testing lasted 3 to 12 ms.
+constexpr unsigned DpadTapSamples = 3;
+
+// Per-pad run lengths, fed every poller sample. Sample() returns the D-pad
+// bits whose run just reached DpadTapSamples.
+struct DpadRuns {
+    uint8_t run[4] = {};
+    uint16_t Sample(uint16_t buttons)
+    {
+        uint16_t reached = 0;
+        for (unsigned i = 0; i < 4; ++i) {
+            if (buttons & (1u << i)) {
+                if (run[i] < 255 && ++run[i] == DpadTapSamples) reached |= uint16_t(1u << i);
+            } else {
+                run[i] = 0;
+            }
+        }
+        return reached;
+    }
+};
+
+// The D-pad state shown to the game, from what it was shown last frame, the
+// directions tapped (held DpadTapSamples or longer) since then, and the state
+// at this read. Each axis (up/down, left/right) is decided on its own; a tap
+// counts on an axis only if it is the one direction tapped there.
+//   - The read holds the opposite of the tap: the held direction wins, as in
+//     ResolveOpposites, except Down tapped with Up at the read. That tap came
+//     first, so it is shown this frame and Up on the next; this is what keeps
+//     a fast Down -> Up a super jump.
+//   - Last frame showed the opposite (Down, then Up tapped and let go): the
+//     tap is shown.
+//   - The read is neutral on both axes: the tap is shown.
+//   - The read holds the same direction as last frame (Left, Up tapped,
+//     back to Left): the tap was a deliberate excursion, shown with it.
+//   - Otherwise (the read holds the other axis, e.g. a lever passing through
+//     Up on its way to Right) the tap is dropped and the read is shown.
+// A tapped direction is never OR-ed into the same axis as a held one.
+constexpr uint16_t ReportDpad(uint16_t previous, uint16_t tapped, uint16_t current)
+{
+    const uint16_t held = current & DpadMask;
+    const uint16_t taps = tapped & ~previous & ~current & DpadMask;
+    uint16_t shown = held;
+    for (const uint16_t axis : {DpadUpDown, DpadLeftRight}) {
+        const uint16_t t = taps & axis;
+        if (!t || (t & (t - 1))) continue;
+        if (held & axis) {
+            // Against the opposite direction held at the read the held one
+            // wins (ResolveOpposites), except Down tapped then Up held: that
+            // is a fast super jump, so Down is shown this frame, Up the next.
+            if (t == 0x0002 && (held & axis) == 0x0001)
+                shown = static_cast<uint16_t>((shown & ~axis) | t);
+        }
+        else if ((previous & axis) || !held || (previous & DpadMask) == held)
+            shown |= t;
+    }
+    return shown;
+}
+
+// XInput buttons: Report for the face, shoulder and menu buttons, ReportDpad
+// for the D-pad nibble.
+constexpr uint16_t ReportXButtons(uint16_t previous, uint16_t anyDown, uint16_t tapped,
+                                  uint16_t current)
+{
+    return static_cast<uint16_t>((Report<uint16_t>(previous, anyDown, current) & ~DpadMask) |
+                                 ReportDpad(previous, tapped, current));
 }
 
 // The inputs Report keeps down though they were let go and pressed again
