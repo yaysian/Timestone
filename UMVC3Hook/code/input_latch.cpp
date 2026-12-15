@@ -59,6 +59,8 @@ enum class Status { Starting, Ready, Failed, Stopped };
 std::atomic<Status> status{Status::Starting};
 HANDLE wakeEvent = nullptr;
 std::atomic<uint64_t> windows[XUSER_MAX_COUNT];
+// D-pad directions held DpadTapSamples or longer since the last read.
+std::atomic<uint16_t> dpadTaps[XUSER_MAX_COUNT];
 std::atomic<ULONGLONG> lastUse[XUSER_MAX_COUNT];
 std::atomic<uint32_t> recovered{0};
 
@@ -88,6 +90,7 @@ DWORD WINAPI Poller(void*)
                 highResolution ? "high-resolution" : period ? "1 ms period" : "default");
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     }
+    DpadRuns dpadRuns[XUSER_MAX_COUNT];
     while (status.load(std::memory_order_relaxed) == Status::Ready) {
         const ULONGLONG now = GetTickCount64();
         bool active = false;
@@ -105,6 +108,8 @@ DWORD WINAPI Poller(void*)
                 continue;
             const auto& pad = state.Gamepad;
             InputDropCheck_Raw(user, pad.wButtons, pad.bLeftTrigger, pad.bRightTrigger);
+            if (const uint16_t reached = dpadRuns[user].Sample(pad.wButtons))
+                dpadTaps[user].fetch_or(reached, std::memory_order_relaxed);
             uint64_t window = windows[user].load(std::memory_order_relaxed);
             uint64_t merged;
             do {
@@ -584,6 +589,7 @@ void InputLatch_XInput(uint64_t slotBase, XInputState* state)
     // This read starts the next window; everything sampled since the last one closes this.
     const uint64_t sampled = windows[user].exchange(
         Sample(state->wButtons, state->bLeftTrigger, state->bRightTrigger), std::memory_order_relaxed);
+    const uint16_t tapped = dpadTaps[user].exchange(0, std::memory_order_relaxed);
     XSlot& slot = xslots[index];
     const bool continuing = slot.valid && slot.user == user && ContinueWindow(slot.readMs, readMs);
     uint16_t latched = state->wButtons;
@@ -591,7 +597,10 @@ void InputLatch_XInput(uint64_t slotBase, XInputState* state)
         const XWindow window = Unpack(Merge(sampled, state->wButtons, state->bLeftTrigger,
                                             state->bRightTrigger));
         const uint8_t threshold = *reinterpret_cast<const uint8_t*>(slotBase + SlotTriggerThreshold);
-        latched = Report<uint16_t>(slot.buttons, window.anyDown, state->wButtons);
+        // The D-pad by ReportDpad (one lever: taps, never a latched diagonal),
+        // the rest by Report; then a kept tap never stands against the
+        // opposite direction held at the read.
+        latched = ReportXButtons(slot.buttons, window.anyDown, tapped, state->wButtons);
         const uint16_t buttons = ResolveOpposites(latched, state->wButtons);
         const uint8_t left = ReportTrigger(slot.left, state->bLeftTrigger, window.maxLeft, threshold);
         const uint8_t right = ReportTrigger(slot.right, state->bRightTrigger, window.maxRight, threshold);
