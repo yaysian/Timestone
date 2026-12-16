@@ -174,6 +174,30 @@ constexpr uint16_t ReportDpad(uint16_t previous, uint16_t tapped, uint16_t curre
     return shown;
 }
 
+// DirectInput pads: the D-pad as the pad mask has it (up 0x10, right 0x20,
+// down 0x40, left 0x80), whatever gives it (the hat, or axes the device map
+// reads as one), decided by the same rule as XInput (ReportDpad). `tapped` is
+// the directions held DpadTapSamples ms or longer inside the window (by the
+// buffered events' times), `previous` the mask shown last read, `current`
+// the mask the game's decode gave now. Returns the whole mask to show: the
+// D-pad nibble replaced, everything else as decoded.
+constexpr uint32_t DiDpadBits = 0xF0;
+constexpr uint16_t DiDpadToX(uint32_t mask)
+{
+    return static_cast<uint16_t>((mask & 0x10 ? 0x1 : 0) | (mask & 0x40 ? 0x2 : 0) |
+                                 (mask & 0x80 ? 0x4 : 0) | (mask & 0x20 ? 0x8 : 0));
+}
+constexpr uint32_t XDpadToDi(uint16_t buttons)
+{
+    return (buttons & 0x1 ? 0x10u : 0) | (buttons & 0x2 ? 0x40u : 0) |
+           (buttons & 0x4 ? 0x80u : 0) | (buttons & 0x8 ? 0x20u : 0);
+}
+constexpr uint32_t ReportDiDpad(uint32_t previous, uint32_t tapped, uint32_t current)
+{
+    return (current & ~DiDpadBits) |
+           XDpadToDi(ReportDpad(DiDpadToX(previous), DiDpadToX(tapped), DiDpadToX(current)));
+}
+
 // XInput buttons: Report for the face, shoulder and menu buttons, ReportDpad
 // for the D-pad nibble.
 constexpr uint16_t ReportXButtons(uint16_t previous, uint16_t anyDown, uint16_t tapped,

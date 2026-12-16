@@ -373,6 +373,9 @@ void __fastcall CnvWinPad(uintptr_t pad, uintptr_t slot)
     uint32_t directionsPressed = 0;
     // Every direction the hat and the axes gave inside a whole window.
     uint32_t anyDirections = 0;
+    // The D-pad directions that went down and up inside it, held long enough
+    // to count as a tap (DpadTapSamples ms).
+    uint32_t dpadTapped = 0;
     bool latchDirections = false;
     if (index < 4 && device) {
         auto* buttons = reinterpret_cast<uint8_t*>(slot + SlotDiButtons);
@@ -392,6 +395,10 @@ void __fastcall CnvWinPad(uintptr_t pad, uintptr_t slot)
         bool following = false;
         uint32_t directions = 0;
         unsigned decodes = 0;
+        // D-pad directions by the events' times: when each went down, and the
+        // ones held DpadTapSamples ms or longer (ReportDiDpad). A direction
+        // already down when the window began counts as held long enough.
+        uint32_t downAt[4] = {}, timed = 0;
         const bool complete = Drain(device, state.refused, "DirectInput pad",
             [&](DWORD offset, DWORD data, DWORD time) {
                 if (offset - DiButtonOffset < DiButtons) {
@@ -421,6 +428,16 @@ void __fastcall CnvWinPad(uintptr_t pad, uintptr_t slot)
                     if (hat || decodes < DirectionDecodes) {
                         if (!hat) ++decodes;
                         const uint32_t next = DecodeDirections(pad, slot, head);
+                        for (unsigned i = 0; i < 4; ++i) {
+                            const uint32_t bit = 0x10u << i;
+                            if ((next & bit) && !(directions & bit)) {
+                                downAt[i] = time;
+                                timed |= bit;
+                            } else if (!(next & bit) && (directions & bit) &&
+                                       (!(timed & bit) || time - downAt[i] >= DpadTapSamples)) {
+                                dpadTapped |= bit;
+                            }
+                        }
                         check.dirPresses += __builtin_popcount(next & ~directions);
                         directionsPressed |= next & ~directions;
                         anyDirections |= next;
@@ -490,19 +507,22 @@ void __fastcall CnvWinPad(uintptr_t pad, uintptr_t slot)
         state.readMs = now;
     }
     originalCnvWinPad(pad, slot);
-    // A D-pad direction that went down and up again between two reads: the
-    // decode has just given the mask without it, so it is put in as a press
-    // (input_latch_logic.h). It is let go by the next decode, which finds it
-    // in the mask before.
+    // The D-pad by the same rule as XInput (ReportDiDpad, input_latch_logic.h):
+    // a direction tapped between two reads and held DpadTapSamples ms or longer
+    // is put in the mask the decode has just given, as a press; it is let go by
+    // the next decode, which finds it in the mask before. A blip shorter than
+    // that, or one on the other axis while a lever passes through it, is not
+    // shown, and a fast Down -> Up shows Down first so it stays a super jump.
     uint32_t keptDirections = 0;
     if (latchDirections && anyDirections) {
         auto field = [&](uintptr_t offset) { return reinterpret_cast<uint32_t*>(slot + offset); };
         const uint32_t previous = *field(SlotPrevious), current = *field(SlotMask);
-        keptDirections = KeepDirections(previous, anyDirections, current);
-        if (anyDirections & ~previous & ~current & 0xF0 & ~keptDirections)
+        const uint32_t reported = ReportDiDpad(previous, dpadTapped, current);
+        keptDirections = reported & ~current & DiDpadBits;
+        if (anyDirections & ~previous & ~current & DiDpadBits & ~keptDirections)
             InputDropCheck_Restored(InputDropDevice::DirectInput);
-        if (keptDirections) {
-            const uint32_t mask = current | keptDirections, changed = mask ^ previous;
+        if (reported != current) {
+            const uint32_t mask = reported, changed = mask ^ previous;
             *field(SlotMask) = mask;
             *field(SlotChanged) = changed;
             *field(SlotPressed) = changed & mask;

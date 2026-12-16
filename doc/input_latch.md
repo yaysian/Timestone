@@ -41,7 +41,8 @@ read, or neither, are left alone. Per device:
   so the game's own decode is asked (on a copy of the slot) what the buttons
   down now give and what each kept tap adds. Only on a read that has a kept
   tap. For the D-pad given by the hat or the axes, the mask of the read
-  itself says what is held (`KeepDirections`).
+  itself says what is held, and the D-pad is decided by the XInput D-pad rule
+  (`ReportDiDpad`, see below).
 - Keyboard: the keys bound to up, down, left and right, told to the latch by
   the controller on netplay frames (`InputLatch_SetDirectionKeys`); none
   before the first. A direction bound to Shift, Ctrl or Alt is not covered.
@@ -106,9 +107,18 @@ back looks like; the rest are flicks from rest that a latch would keep.
 The DirectInput hat and axes have no button byte to set before the decode.
 Their buffered changes are replayed through the game's own decode on a copy
 of the slot (every hat change; up to 16 axis changes a window), which gives
-every direction they held inside the window. After the real decode, a D-pad
-direction that was in none of the two reads is added to the slot's mask as a
-press: mask `+0x164`, pressed `+0x16C`, released `+0x170`, changed `+0x174`
+every direction they held inside the window, and by the events' times how
+long each D-pad direction was down. After the real decode the D-pad is decided
+by the same rule as the XInput D-pad (`ReportDiDpad`, which maps the pad mask's
+up 0x10 / right 0x20 / down 0x40 / left 0x80 onto `ReportDpad`): a direction
+counts as tapped only if it was down `DpadTapSamples` ms or longer, a tap on
+the other axis than the one held (an Up blip while Right is held, or a lever
+passing through Up on its way to Right) is not shown unless it is an excursion
+from the same held direction, and a Down tap with Up held at the read shows
+Down first. 0.6.102's `KeepDirections` added any tap not against the opposite
+held direction, so a 1-3 ms Up blip with Right or Left held read as a forward
+or back jump (13 players in the 0.6.102 logs; 40 of 40 in the in-game test).
+A direction to show is set in the slot's mask as a press: mask `+0x164`, pressed `+0x16C`, released `+0x170`, changed `+0x174`
 and repeat `+0x178` are set as the decode would have set them. The next
 decode finds it in the mask before and lets it go. In the 0.6.101 logs 188 of
 9,998 direction presses on DirectInput pads (1.9%) were shown by no read;

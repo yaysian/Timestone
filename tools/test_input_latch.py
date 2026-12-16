@@ -101,6 +101,21 @@ int main() {
         assert(KeepDirections(0x20, 0x20 | 0x40, 0x20) == 0x40); // down tapped while right stays
         assert(KeepDirections(0, 0x10000 | 0x20000, 0) == 0); // the left stick is not latched
         assert(KeepDirections(0, 0x1000 | 0x10, 0) == 0x10);  // nor anything but the D-pad
+        // DirectInput D-pad by the XInput rule (ReportDiDpad): `tapped` holds
+        // only taps of DpadTapSamples ms or longer, so a shorter blip is absent.
+        static_assert(DiDpadToX(0x10) == 0x1 && DiDpadToX(0x40) == 0x2 &&
+                      DiDpadToX(0x80) == 0x4 && DiDpadToX(0x20) == 0x8);
+        static_assert(XDpadToDi(DiDpadToX(0xF0)) == 0xF0);
+        static_assert(ReportDiDpad(0x20, 0, 0x20) == 0x20);        // Right held, short Up blip: Right
+        static_assert(ReportDiDpad(0x80, 0, 0x80) == 0x80);        // Left held, short Up blip: Left
+        static_assert(ReportDiDpad(0, 0x10, 0x20) == 0x20);        // lever through Up to Right: Right
+        static_assert(ReportDiDpad(0x80, 0x10, 0x80) == 0x90);     // Left, Up tap, Left: back jump
+        static_assert(ReportDiDpad(0, 0x40, 0x10) == 0x40);        // Down tap, Up held: Down first
+        static_assert(ReportDiDpad(0x40, 0, 0x10) == 0x10);        // ... then Up: a super jump
+        static_assert(ReportDiDpad(0, 0x10, 0x40) == 0x40);        // Up tap, Down held: Down wins
+        static_assert(ReportDiDpad(0, 0x10, 0) == 0x10);           // Up tap at neutral: shown
+        static_assert(ReportDiDpad(0, 0x10, 0x1000) == 0x1010);    // other bits kept as decoded
+        static_assert(ReportDiDpad(0, 0, 0x10000) == 0x10000);     // the left stick is not touched
     }
     {   // The left stick, counted only: up 0x10000, right 0x20000, down 0x40000, left 0x80000.
         const auto taps = [](uint32_t before, uint32_t previous, uint32_t any, uint32_t current) {
