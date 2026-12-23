@@ -15,6 +15,16 @@ float FrameStepper_GetStatusHudBottom();
 // it in a match; the lobby's settings screen sets it. Saved to the ini.
 int FrameStepper_GetStatusHudMode();
 bool FrameStepper_SetStatusHudMode(int mode);
+// The key that shows the performance chart (live_benchmark.cpp), as a virtual
+// key code; 0 (the row above the letters) by default. The pause menu's
+// Settings panel changes it. Saved to the ini.
+int FrameStepper_GetPerformanceKey();
+bool FrameStepper_SetPerformanceKey(int vk);
+// Another hotkey of the mod's: the F keys, [ and ], P (unpauses), and the
+// frame stepper's own two.
+bool FrameStepper_IsHotkey(int vk);
+// The performance chart key's name, to show on screen.
+const char* FrameStepper_GetPerformanceKeyName();
 // The frame stepper has the game paused (F3 then advances a frame).
 bool FrameStepper_IsPaused();
 void FrameStepper_DrawAutoTest();

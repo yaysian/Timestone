@@ -60,6 +60,34 @@ uint32_t g_pollPrevHeld = 0; // game thread: held buttons of the previous poll
 uint32_t g_navPrevHeld = 0;  // overlay thread
 bool g_closeRequested = false;
 
+// The Settings panel's performance chart key (overlay thread).
+bool g_waitingForKey = false; // the next key pressed becomes it
+bool g_keyTaken = false;      // the last one pressed already does something
+bool g_keySaveFailed = false;
+
+// Takes every key pressed this frame, so that none of them also does what it
+// normally does (Esc would close the menu, F11 restart the match).
+void ReadPerformanceKey()
+{
+    int chosen = 0;
+    // From Backspace: the codes below it are mouse buttons.
+    for (int vk = VK_BACK; vk < 0xFF; ++vk) {
+        if (!KeyPressed(vk)) continue;
+        // Shift, Ctrl and Alt also come as their left or right key.
+        if (vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU) continue;
+        if (!chosen) chosen = vk;
+    }
+    if (!chosen) return;
+    if (chosen == VK_ESCAPE) {
+        g_waitingForKey = false;
+        return;
+    }
+    g_keyTaken = FrameStepper_IsHotkey(chosen);
+    if (g_keyTaken) return;
+    g_keySaveFailed = !FrameStepper_SetPerformanceKey(chosen);
+    g_waitingForKey = false;
+}
+
 void ExitGame()
 {
     HWND window = GetForegroundWindow();
@@ -174,6 +202,9 @@ void EscMenuImGui_Update()
         g_openShared.store(false, std::memory_order_release);
         return;
     }
+
+    if (!g_open) g_waitingForKey = g_keyTaken = false;
+    if (g_waitingForKey) ReadPerformanceKey();
 
     const bool toggle = selecting
         ? KeyPressed(VK_F3) || (g_open && (KeyPressed(VK_ESCAPE) || padToggle))
@@ -303,6 +334,24 @@ void EscMenuImGui_Draw()
     else if (sendState == 3) ImGui::TextUnformatted("Could not send the log.");
     else if (sendState == 4) ImGui::TextUnformatted("Log uploads are paused for now. Nothing was sent.");
     else ImGui::TextDisabled("Sends the log with names and IDs taken out.");
+    ImGui::Separator();
+    char keyLabel[64];
+    if (g_waitingForKey)
+        snprintf(keyLabel, sizeof(keyLabel), "Press a key... (Esc cancels)###PerformanceKey");
+    else
+        snprintf(keyLabel, sizeof(keyLabel), "Performance chart key: %s###PerformanceKey",
+                 FrameStepper_GetPerformanceKeyName());
+    ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_FrameBg));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::GetStyleColorVec4(ImGuiCol_FrameBgHovered));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImGui::GetStyleColorVec4(ImGuiCol_FrameBgActive));
+    if (ImGui::Button(keyLabel)) {
+        g_waitingForKey = !g_waitingForKey;
+        g_keyTaken = g_keySaveFailed = false;
+    }
+    ImGui::PopStyleColor(3);
+    if (g_keyTaken) ImGui::TextUnformatted("That key is already used. Press another.");
+    else if (g_keySaveFailed) ImGui::TextUnformatted("Could not save the key; it lasts until you quit.");
+    else ImGui::TextDisabled("Click, then press the new key.");
     const ImVec2 settingsPos = ImGui::GetWindowPos();
     const ImVec2 settingsSize = ImGui::GetWindowSize();
     ImGui::End();

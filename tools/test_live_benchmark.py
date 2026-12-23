@@ -143,6 +143,9 @@ bool EscMenuImGui_IsOpen() { return menu; }
 bool SteamTransport_IsActive() { return steam; }
 int connectionQueries = 0;
 const char* SteamLobby_GetConnectionType() { ++connectionQueries; return "Direct"; }
+int FrameStepper_GetPerformanceKey() { return '0'; }
+const char* FrameStepper_GetPerformanceKeyName() { return "0"; }
+bool LobbyFlow_WantsText() { return false; }
 bool KeyPressed(int vk) { assert(vk == '0'); const bool pressed = key; key = false; return pressed; }
 std::deque<std::vector<uint8_t>> inbound;
 std::vector<std::vector<uint8_t>> outbound;

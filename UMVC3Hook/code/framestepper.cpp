@@ -1490,6 +1490,77 @@ bool FrameStepper_SetStatusHudMode(int mode)
     return SaveStatusHudMode();
 }
 
+// Read at its first use, not in LoadConfig: that waits for the first netplay
+// match, and the chart also works offline.
+static int& PerformanceKey()
+{
+    static int key = [] {
+        char iniPath[MAX_PATH];
+        GetConfigPath(iniPath, sizeof(iniPath));
+        const int vk = GetPrivateProfileIntA("FrameStepper", "PerformanceKey", '0', iniPath);
+        return vk > 0 && vk <= 0xFF ? vk : '0';
+    }();
+    return key;
+}
+
+int FrameStepper_GetPerformanceKey() { return PerformanceKey(); }
+
+bool FrameStepper_IsHotkey(int vk)
+{
+    return (vk >= VK_F1 && vk <= VK_F12) || vk == VK_OEM_4 || vk == VK_OEM_6 ||
+           vk == 'P' || vk == KEY_PAUSE || vk == KEY_ADVANCE;
+}
+
+bool FrameStepper_SetPerformanceKey(int vk)
+{
+    if (vk <= 0 || vk > 0xFF)
+        return false;
+    PerformanceKey() = vk;
+
+    char iniPath[MAX_PATH];
+    GetConfigPath(iniPath, sizeof(iniPath));
+    char value[8];
+    snprintf(value, sizeof(value), "%d", vk);
+    if (!iniPath[0] || !IniSafe_WriteString(
+            "FrameStepper", "PerformanceKey", value, iniPath)) {
+        HookLog("FrameStepper: failed to save the performance chart key to %s\n", iniPath);
+        return false;
+    }
+    return true;
+}
+
+const char* FrameStepper_GetPerformanceKeyName()
+{
+    static int namedKey = 0;
+    static char name[32];
+    const int vk = PerformanceKey();
+    if (vk == namedKey)
+        return name;
+    namedKey = vk;
+    if ((vk >= '0' && vk <= '9') || (vk >= 'A' && vk <= 'Z')) {
+        snprintf(name, sizeof(name), "%c", vk);
+        return name;
+    }
+    // These share a scan code with a numpad key, or with the left-hand key
+    // of a pair; the extended bit tells them apart.
+    const bool extended = (vk >= VK_PRIOR && vk <= VK_DOWN) || vk == VK_INSERT ||
+        vk == VK_DELETE || vk == VK_DIVIDE || vk == VK_NUMLOCK || vk == VK_RCONTROL ||
+        vk == VK_RMENU || vk == VK_LWIN || vk == VK_RWIN || vk == VK_APPS;
+    const LONG scan = (LONG)(MapVirtualKeyW((UINT)vk, MAPVK_VK_TO_VSC) & 0xFF);
+    WCHAR wide[32] = {};
+    const int length = scan
+        ? GetKeyNameTextW((scan << 16) | (extended ? 1 << 24 : 0), wide, 32) : 0;
+    // The overlay's font has only the plain Latin characters.
+    bool plain = length > 0 && length < (int)sizeof(name);
+    for (int i = 0; plain && i < length; ++i) {
+        plain = wide[i] >= 0x20 && wide[i] < 0x7F;
+        name[i] = (char)wide[i];
+    }
+    if (plain) name[length] = '\0';
+    else snprintf(name, sizeof(name), "key %d", vk);
+    return name;
+}
+
 // ---------------------------------------------------------------------------
 // Hooked SetText — show "PAUSED" instead of "NOW LOADING" when stepper is on
 // ---------------------------------------------------------------------------
