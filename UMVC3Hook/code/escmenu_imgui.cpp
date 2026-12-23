@@ -60,7 +60,7 @@ uint32_t g_pollPrevHeld = 0; // game thread: held buttons of the previous poll
 uint32_t g_navPrevHeld = 0;  // overlay thread
 bool g_closeRequested = false;
 
-// The Settings panel's performance chart key (overlay thread).
+// The Settings panel's Performance Test key (overlay thread).
 bool g_waitingForKey = false; // the next key pressed becomes it
 bool g_keyTaken = false;      // the last one pressed already does something
 bool g_keySaveFailed = false;
@@ -339,7 +339,7 @@ void EscMenuImGui_Draw()
     if (g_waitingForKey)
         snprintf(keyLabel, sizeof(keyLabel), "Press a key... (Esc cancels)###PerformanceKey");
     else
-        snprintf(keyLabel, sizeof(keyLabel), "Performance chart key: %s###PerformanceKey",
+        snprintf(keyLabel, sizeof(keyLabel), "Performance Test key: %s###PerformanceKey",
                  FrameStepper_GetPerformanceKeyName());
     ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_FrameBg));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::GetStyleColorVec4(ImGuiCol_FrameBgHovered));
