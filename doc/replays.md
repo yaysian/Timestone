@@ -43,7 +43,8 @@ written the file is `*.tsr.part`.
   game, `ReplayConfig`, both names. A browser needs nothing else.
 - Chunks: type byte, 32-bit payload size, payload. Unknown types are skipped.
   `INPUTS`, `CHECKS`, `ROLLBACK`, `DESYNC`, `TAIL`, `CRASH`, `END`
-  (`replay.h`).
+  (`replay.h`), and `SENT`, `STATE`, `SETUP` (below). The version is still 1:
+  a build without the last three passes over them and plays the file.
 - `REPLAY_FLAG_PACKED` (on: `kPacked` in `replay.cpp`): chunk numbers are
   varints and inputs are run-length coded per chunk. Off, every number is 32
   bits and every frame is written. The test's 5000 synthetic frames pack to
@@ -76,6 +77,53 @@ chunk, the header is rewritten and the file renamed.
 - **A frame that left the input rings before it was logged** used to be
   logged as neutral silently. It still is, but the file is flagged
   `REPLAY_FLAG_INCOMPLETE` and a line is logged.
+
+## For looking into eaten inputs
+
+**Built 2026-12-29, not run in the game.** Three chunk types that playback does
+not use. `python3 tools/replay_details.py game.tsr [first] [last]` prints them
+next to the inputs.
+
+- **`SENT`**: what the recorder's controller sent for each frame, through the
+  same bindings and in the same bits as the file's inputs, but before Timestone
+  had a hand in it. Only written where it stops or starts being the frame's
+  input, so nothing between two entries means the two were equal. It differs
+  when the latch kept a tap that came and went between two reads (played, not
+  sent), when opposite directions were cleaned up (sent, not played), and when
+  the pause menu kept the pad from the game. A direction that drops out in the
+  inputs with `SENT` saying "same" was let go of as far as the pad's own report
+  goes. It is one sample a frame, at the game's read: a drop shorter than that
+  is not seen. The keyboard's part is as the game was given it (after the
+  latch). Indexed by the frame the input is played on, not the one it was read
+  on, so the delay needs no working out.
+- **`STATE`**: for the two characters who are out, at the end of each frame:
+  which team member, action number (`mAnmNo`), airborne, hitstun, blockstun,
+  the game's own damage state number (`mDmgSta`), and whether player 1 is on
+  the left. Written when any of it changes. Hitstun and blockstun are
+  `mStiffDmg` / `mStiffGuard` above zero, by their names in the member audit;
+  that they mean that has not been checked in the game, which is why
+  `mDmgSta` is there as well. Side is a comparison of the two positions, not
+  the way a character faces: just after a switch they can disagree for a
+  moment. Assists are not covered.
+- **`SETUP`**: at the first pad read of a game and again when any of it
+  changes (a controller lost or plugged in, a delay change): delay, the late
+  read limit and `SliceLateReads`, simple mode, each pad slot's API, model
+  name, USB id, connection and thresholds, and the pad and keyboard bindings.
+  Never a serial number or a device path. "USB" means only that nothing said
+  Bluetooth or wireless, so a virtual controller (Steam Input, DS4Windows) is
+  USB too. The names come from the listing made on a worker thread at the
+  match's launch (`EnvironmentLog_Controllers`); an XInput slot is matched with
+  it by USB id through `XInputGetCapabilitiesEx`.
+
+A frame's state may be simulated several times until its inputs are final, so
+`controller.cpp` keeps the last answer for each frame in a ring
+(`NoteReplayState`) and `replay.cpp` takes it out 32 frames later, past any
+rollback (`kDetailLag`), or at the end of the game. `SENT` and `STATE` are
+written once 512 bytes have gathered, so a process that is killed loses the
+last stretch of them; a crash that reaches the handler does not.
+
+**Size**: an action change is 4 bytes, `SETUP` about 200 a game. Not measured
+on a real game yet; `replay_details.py` prints the bytes each kind took.
 
 ## Crashes and exits
 

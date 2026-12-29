@@ -97,6 +97,10 @@ enum : uint8_t {
     REPLAY_CHUNK_CRASH = 6,    // code, address low/high, frame, resimulating, resim frame
     REPLAY_CHUNK_END = 7,      // reason, winner, frames
     REPLAY_CHUNK_DESYNC_PARTS = 8, // as CHECKS: this peer's own, for the frames of DESYNC
+    // For looking into a report of eaten inputs; playback uses none of them.
+    REPLAY_CHUNK_SENT = 9,   // where the recorder's controller sent something else (ReplaySent)
+    REPLAY_CHUNK_STATE = 10, // what both characters were doing, on change (ReplayState)
+    REPLAY_CHUNK_SETUP = 11, // the recorder's controllers and input settings (ReplaySetup)
 };
 constexpr uint8_t kReplayNoWinner = 0xFF;
 constexpr uint16_t kReplayVersion = 1;
@@ -143,6 +147,79 @@ struct ReplayDesyncSample {
     uint32_t valid; // bit 0: local, bit 1: remote
     uint32_t local, remote;
 };
+
+// What the recording player's controller sent for a frame, through the same
+// bindings as the inputs of the file and in the same bits, but before Timestone
+// had a hand in it: no tap kept between two reads, no opposite directions
+// resolved, nothing withheld by the pause menu. The keyboard's part is as the
+// game was given it. Told by the frame the input is played on, so it lines up
+// with `inputs` whatever the delay is. Written where it changes: most of a game
+// is one Same.
+struct ReplaySent {
+    enum Kind : uint8_t {
+        NotRead, // no read was made for the frame (the start of a game, a delay that grew)
+        Same,    // exactly the frame's input
+        Other,   // `input`
+    } kind = NotRead;
+    uint32_t input = 0;
+    bool operator==(const ReplaySent&) const = default;
+};
+struct ReplaySentChange {
+    int32_t frame;
+    ReplaySent sent;
+};
+
+// What the two characters who are out were doing at the end of a frame, once
+// no rollback can change it. Written where any of it changes.
+enum : uint32_t {
+    REPLAY_STATUS_AIRBORNE = 1u << 0,
+    REPLAY_STATUS_HITSTUN = 1u << 1,   // mStiffDmg is running
+    REPLAY_STATUS_BLOCKSTUN = 1u << 2, // mStiffGuard is running
+    // From here on mDmgSta, the game's own number for the reaction.
+    REPLAY_STATUS_DAMAGE_SHIFT = 3,
+};
+struct ReplayState {
+    int32_t member[2] = {-1, -1}; // place in the team (config.chars[team][member]); -1: nobody
+    int32_t action[2] = {-1, -1};    // mAnmNo
+    uint32_t status[2] = {0, 0};
+    bool p1OnLeft = true;
+    bool operator==(const ReplayState&) const = default;
+};
+struct ReplayStateChange {
+    int32_t frame;
+    ReplayState state;
+};
+
+// The recording player's controllers and input settings, from `frame` on. No
+// serial number and no device path: players hand these files around.
+struct ReplayPad {
+    enum Api : uint8_t { UnknownApi, XInput, DirectInput };
+    enum Connection : uint8_t { UnknownConnection, Usb, Bluetooth, Wireless };
+    uint8_t slot = 0;
+    uint8_t api = UnknownApi;
+    uint8_t connection = UnknownConnection;
+    bool ignored = false; // the DirectInput copy of a controller XInput has too
+    uint16_t vendor = 0, product = 0; // 0: not known
+    uint8_t triggerThreshold = 0;
+    uint16_t stickThreshold = 0;
+    char name[48] = {}; // the model, UTF-8; empty when not known
+};
+constexpr int kReplayPadBits = 24, kReplayKeyActions = 20;
+struct ReplaySetup {
+    int32_t frame = 0;
+    uint8_t delayFrames = 0;
+    bool sliceLateReads = false; // [Input] SliceLateReads
+    uint8_t lateReadMs = 0;      // a read this late keeps no tap
+    bool alternateMap = false;   // the simple mode's bindings
+    uint8_t padCount = 0;
+    ReplayPad pads[4];
+    // What each bit of the pad's mask (doc/pad.md) presses, and each key
+    // (a virtual key code, 0 for none).
+    uint32_t padBindings[kReplayPadBits] = {};
+    uint8_t keyCount = 0;
+    struct Key { uint8_t key; uint32_t input; } keys[kReplayKeyActions] = {};
+};
+
 struct ReplayFile {
     ReplayFileHeader header = {};
     std::vector<uint32_t> inputs;     // two per frame, from frame 0
@@ -151,6 +228,10 @@ struct ReplayFile {
     std::vector<ReplayRollbackEvent> rollbacks;
     std::vector<ReplayDesyncSample> desync;
     std::vector<ReplayCheck> desyncParts; // this peer's checksums of those frames, in parts
+    // Each holds from its frame until the next. A file without them has none.
+    std::vector<ReplaySentChange> sent;
+    std::vector<ReplayStateChange> states;
+    std::vector<ReplaySetup> setups;
     bool ended = false;   // an END chunk was read
     size_t validBytes = 0; // up to the last whole chunk
 };
@@ -180,6 +261,10 @@ void Replay_RecRollback(int32_t startFrame, int32_t endFrame);
 void Replay_RecMisprediction(int32_t frame, uint32_t used, uint32_t actual);
 // A frame's input had left the input rings before it was logged.
 void Replay_RecIncomplete(int32_t frame);
+// A game is being written: what the recorder asks the controller for is worth
+// keeping. Game thread.
+bool Replay_IsRecording();
+void Replay_RecSetup(const ReplaySetup& setup);
 // From the crash handler, on the crashing thread. Allocates nothing.
 void Replay_OnCrash(uint32_t code, uint64_t address);
 // The replay of a desynced game that Replay_Shutdown or Replay_OnCrash closed,

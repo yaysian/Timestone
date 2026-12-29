@@ -305,6 +305,12 @@ constexpr uint32_t DirectionMask = 0xF00F0;
 // in motion makes more, and what it did after these is not looked at.
 constexpr unsigned DirectionDecodes = 16;
 
+// Each slot's mask as its device stood at the last poll (InputLatch_AsRead).
+struct AsRead {
+    bool valid;
+    uint32_t mask;
+} asReadMasks[4];
+
 struct DSlot {
     IDirectInputDevice8A* device;
     IDirectInputDevice8A* refused;
@@ -432,6 +438,9 @@ void __fastcall CnvWinPad(uintptr_t pad, uintptr_t slot)
     // Every direction the hat and the axes gave inside a whole window.
     uint32_t anyDirections = 0;
     bool latchDirections = false;
+    // The buttons as the device has them now, and whether the slot was given others.
+    uint32_t deviceButtons = 0;
+    bool buttonsReplaced = false;
     if (index < 4 && device) {
         auto* buttons = reinterpret_cast<uint8_t*>(slot + SlotDiButtons);
         uint32_t current = 0;
@@ -543,6 +552,8 @@ void __fastcall CnvWinPad(uintptr_t pad, uintptr_t slot)
             state.slices.Clear();
         }
         state.readTick = tick;
+        deviceButtons = current;
+        buttonsReplaced = shown != current;
         if (shown != current) {
             for (unsigned i = 0; i < DiButtons; ++i)
                 if ((shown ^ current) >> i & 1)
@@ -591,6 +602,10 @@ void __fastcall CnvWinPad(uintptr_t pad, uintptr_t slot)
         state.readMs = now;
     }
     originalCnvWinPad(pad, slot);
+    // The decode's own answer, before a kept direction is added below.
+    if (index < 4)
+        asReadMasks[index] = {true, buttonsReplaced ? DecodeButtons(pad, slot, deviceButtons)
+                                                    : *reinterpret_cast<const uint32_t*>(slot + SlotMask)};
     // A direction of the D-pad or the left stick that went down and up again
     // between two reads: the decode has just given the mask without it, so it
     // is put in as a press (input_latch_logic.h). It is let go by the next
@@ -787,11 +802,34 @@ void __fastcall KeyboardUpdateState(uintptr_t self, uint32_t* held)
 }
 } // namespace
 
+bool InputLatch_AsRead(uint32_t slot, uint32_t* mask)
+{
+    if (slot >= 4 || !asReadMasks[slot].valid) return false;
+    *mask = asReadMasks[slot].mask;
+    return true;
+}
+
+void InputLatch_BeginPoll()
+{
+    for (AsRead& read : asReadMasks) read.valid = false;
+}
+
+bool InputLatch_SlicesLateReads()
+{
+    return SliceLateReads();
+}
+
 void InputLatch_XInput(uint64_t slotBase, XInputState* state)
 {
+    const uint8_t index = *reinterpret_cast<const uint8_t*>(slotBase + SlotIndex);
+    if (index < 4)
+        asReadMasks[index] = {true, InputSuggestLogic::Decode(
+            {state->wButtons, state->bLeftTrigger, state->bRightTrigger, state->sThumbLX,
+             state->sThumbLY, state->sThumbRX, state->sThumbRY},
+            *reinterpret_cast<const uint8_t*>(slotBase + SlotTriggerThreshold),
+            *reinterpret_cast<const int16_t*>(slotBase + SlotStickThreshold))};
     if (status.load(std::memory_order_relaxed) != Status::Ready)
         return;
-    const uint8_t index = *reinterpret_cast<const uint8_t*>(slotBase + SlotIndex);
     const uint32_t user = *reinterpret_cast<const uint32_t*>(slotBase + SlotDevice);
     if (index >= 4 || user >= XUSER_MAX_COUNT)
         return;

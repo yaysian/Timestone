@@ -31,6 +31,9 @@ extern "C" uint32_t Controller_GetUsedRemoteInput(int32_t frame);
 extern "C" int Controller_GetChecksumPair(int32_t frame, uint32_t* local, uint32_t* remote);
 extern "C" bool Controller_GetChecksumDetail(int32_t frame, uint32_t* checksum, uint32_t parts[4],
                                              uint32_t rng[6]);
+// What was read and simulated for a frame, while the rings still hold it.
+extern "C" bool Controller_GetReplaySent(int32_t frame, uint32_t* input);
+extern "C" bool Controller_GetReplayState(int32_t frame, ReplayState* state);
 extern "C" bool AutoTest_IsActive();
 
 #ifndef UMVC3HOOK_VERSION
@@ -177,6 +180,78 @@ void PutRollbackEvent(Out& out, const ReplayRollbackEvent& event, bool packed)
     if (event.misprediction) PutNum(out, event.actual, packed);
 }
 
+// The controller's part, a run of (frames since the last one, what). `last` is
+// the frame of the one before it in the file, 0 to begin with.
+void PutSent(Out& out, int32_t& last, int32_t frame, const ReplaySent& sent, bool packed)
+{
+    Out next = out;
+    PutNum(next, static_cast<uint32_t>(frame - last), packed);
+    // An input is 20 bits; what is above them was never the controller's.
+    PutNum(next, sent.kind == ReplaySent::Other ? (sent.input & 0xFFFFFF) + 2
+                                                : static_cast<uint32_t>(sent.kind), packed);
+    out.ok = next.ok;
+    if (!next.ok) return; // nothing of it: the caller tries again
+    out = next;
+    last = frame;
+}
+
+// What changed since `before`: a byte says which fields follow.
+void PutState(Out& out, int32_t& last, int32_t frame, const ReplayState& before,
+              const ReplayState& now, bool packed)
+{
+    uint8_t changed = before.p1OnLeft != now.p1OnLeft ? 0x40 : 0;
+    for (int i = 0; i < 2; ++i) {
+        if (before.member[i] != now.member[i]) changed |= 1 << (i * 3);
+        if (before.action[i] != now.action[i]) changed |= 2 << (i * 3);
+        if (before.status[i] != now.status[i]) changed |= 4 << (i * 3);
+    }
+    Out next = out;
+    PutNum(next, static_cast<uint32_t>(frame - last), packed);
+    PutByte(next, changed);
+    for (int i = 0; i < 2; ++i) {
+        if (changed & 1 << (i * 3)) PutNum(next, static_cast<uint32_t>(now.member[i] + 1), packed);
+        if (changed & 2 << (i * 3)) PutNum(next, static_cast<uint32_t>(now.action[i] + 1), packed);
+        if (changed & 4 << (i * 3)) PutNum(next, now.status[i], packed);
+    }
+    out.ok = next.ok;
+    if (!next.ok) return;
+    out = next;
+    last = frame;
+}
+
+void PutSetup(Out& out, const ReplaySetup& setup, bool packed)
+{
+    const size_t chunk = BeginChunk(out, REPLAY_CHUNK_SETUP);
+    PutNum(out, static_cast<uint32_t>(setup.frame), packed);
+    PutByte(out, setup.delayFrames);
+    PutByte(out, (setup.sliceLateReads ? 1 : 0) | (setup.alternateMap ? 2 : 0));
+    PutByte(out, setup.lateReadMs);
+    PutByte(out, setup.padCount);
+    for (int i = 0; i < setup.padCount; ++i) {
+        const ReplayPad& pad = setup.pads[i];
+        PutByte(out, pad.slot);
+        PutByte(out, pad.api);
+        PutByte(out, pad.connection);
+        PutByte(out, pad.ignored ? 1 : 0);
+        PutNum(out, pad.vendor, packed);
+        PutNum(out, pad.product, packed);
+        PutByte(out, pad.triggerThreshold);
+        PutNum(out, pad.stickThreshold, packed);
+        size_t length = 0;
+        while (length < sizeof(pad.name) - 1 && pad.name[length]) ++length;
+        PutByte(out, static_cast<uint8_t>(length));
+        for (size_t at = 0; at < length; ++at) PutByte(out, static_cast<uint8_t>(pad.name[at]));
+    }
+    PutByte(out, kReplayPadBits);
+    for (uint32_t binding : setup.padBindings) PutNum(out, binding, packed);
+    PutByte(out, setup.keyCount);
+    for (int i = 0; i < setup.keyCount; ++i) {
+        PutByte(out, setup.keys[i].key);
+        PutNum(out, setup.keys[i].input, packed);
+    }
+    EndChunk(out, chunk);
+}
+
 void PutEnd(Out& out, uint8_t reason, uint8_t winner, int32_t frames, bool packed)
 {
     const size_t chunk = BeginChunk(out, REPLAY_CHUNK_END);
@@ -245,6 +320,77 @@ bool GetInputs(In& in, bool packed, size_t framesBefore, std::vector<uint32_t>& 
     return in.at == in.end;
 }
 
+// These three are for reading about a game, not for playing it: one that makes
+// no sense is dropped (false) and the file read on.
+bool GetSent(In& in, bool packed, int32_t& frame, std::vector<ReplaySentChange>& out)
+{
+    while (in.at < in.end) {
+        const uint32_t gap = GetNum(in, packed);
+        const uint32_t what = GetNum(in, packed);
+        if (!in.ok || gap > kMaxFileFrames - static_cast<uint32_t>(frame)) return false;
+        frame += static_cast<int32_t>(gap);
+        ReplaySent sent;
+        sent.kind = what < 2 ? static_cast<ReplaySent::Kind>(what) : ReplaySent::Other;
+        if (what >= 2) sent.input = what - 2;
+        out.push_back({frame, sent});
+    }
+    return true;
+}
+
+bool GetStates(In& in, bool packed, int32_t& frame, ReplayState& state,
+               std::vector<ReplayStateChange>& out)
+{
+    while (in.at < in.end) {
+        const uint32_t gap = GetNum(in, packed);
+        const uint8_t changed = GetByte(in);
+        for (int i = 0; i < 2; ++i) {
+            if (changed & 1 << (i * 3)) state.member[i] = static_cast<int32_t>(GetNum(in, packed) - 1);
+            if (changed & 2 << (i * 3)) state.action[i] = static_cast<int32_t>(GetNum(in, packed) - 1);
+            if (changed & 4 << (i * 3)) state.status[i] = GetNum(in, packed);
+        }
+        if (changed & 0x40) state.p1OnLeft = !state.p1OnLeft;
+        if (!in.ok || gap > kMaxFileFrames - static_cast<uint32_t>(frame)) return false;
+        frame += static_cast<int32_t>(gap);
+        out.push_back({frame, state});
+    }
+    return true;
+}
+
+bool GetSetup(In& in, bool packed, ReplaySetup& setup)
+{
+    setup.frame = static_cast<int32_t>(GetNum(in, packed));
+    setup.delayFrames = GetByte(in);
+    const uint8_t flags = GetByte(in);
+    setup.sliceLateReads = (flags & 1) != 0;
+    setup.alternateMap = (flags & 2) != 0;
+    setup.lateReadMs = GetByte(in);
+    setup.padCount = GetByte(in);
+    if (!in.ok || setup.padCount > 4) return false;
+    for (int i = 0; i < setup.padCount; ++i) {
+        ReplayPad& pad = setup.pads[i];
+        pad.slot = GetByte(in);
+        pad.api = GetByte(in);
+        pad.connection = GetByte(in);
+        pad.ignored = GetByte(in) != 0;
+        pad.vendor = static_cast<uint16_t>(GetNum(in, packed));
+        pad.product = static_cast<uint16_t>(GetNum(in, packed));
+        pad.triggerThreshold = GetByte(in);
+        pad.stickThreshold = static_cast<uint16_t>(GetNum(in, packed));
+        const uint8_t length = GetByte(in);
+        if (length >= sizeof(pad.name)) return false;
+        for (int at = 0; at < length; ++at) pad.name[at] = static_cast<char>(GetByte(in));
+    }
+    if (GetByte(in) != kReplayPadBits) return false;
+    for (uint32_t& binding : setup.padBindings) binding = GetNum(in, packed);
+    setup.keyCount = GetByte(in);
+    if (!in.ok || setup.keyCount > kReplayKeyActions) return false;
+    for (int i = 0; i < setup.keyCount; ++i) {
+        setup.keys[i].key = GetByte(in);
+        setup.keys[i].input = GetNum(in, packed);
+    }
+    return in.ok; // what a newer build put after it is passed over
+}
+
 } // namespace
 
 bool Replay_Parse(const uint8_t* data, size_t size, ReplayFile* out)
@@ -259,6 +405,10 @@ bool Replay_Parse(const uint8_t* data, size_t size, ReplayFile* out)
     const bool packed = (header.flags & REPLAY_FLAG_PACKED) != 0;
     size_t at = header.headerSize;
     out->validBytes = at;
+    // Each of these goes on where its last chunk left off, until one is bad.
+    int32_t sentFrame = 0, stateFrame = 0;
+    ReplayState state;
+    bool sentGood = true, statesGood = true;
     while (size - at >= 5) {
         const uint8_t type = data[at];
         In sizeIn = {data + at + 1, data + at + 5};
@@ -328,6 +478,17 @@ bool Replay_Parse(const uint8_t* data, size_t size, ReplayFile* out)
             }
             break;
         }
+        case REPLAY_CHUNK_SENT:
+            sentGood = sentGood && GetSent(in, packed, sentFrame, out->sent);
+            break;
+        case REPLAY_CHUNK_STATE:
+            statesGood = statesGood && GetStates(in, packed, stateFrame, state, out->states);
+            break;
+        case REPLAY_CHUNK_SETUP: {
+            ReplaySetup setup;
+            if (GetSetup(in, packed, setup)) out->setups.push_back(setup);
+            break;
+        }
         default: break; // a newer build's chunk
         }
         if (!good) break;
@@ -358,6 +519,16 @@ constexpr size_t kKeepLabelled = 100;
 constexpr int32_t kDesyncSamples = 180;
 constexpr int32_t kTailFrames = 64;
 constexpr DWORD kCrashLockMs = 250;
+// A frame's state is taken this long after its inputs are final: further back
+// than any rollback goes (ROLLBACK_WINDOW), well inside controller.cpp's rings.
+constexpr int32_t kDetailLag = 32;
+static_assert(kDetailLag > ROLLBACK_WINDOW);
+// The controller's part and the characters' are written once this much has
+// gathered, a few times a game: a chunk of each every second would be as many
+// bytes of chunk headers as of anything else.
+constexpr size_t kDetailBytes = 512;
+// Controllers plugged in and out, delay changes: more than this is a fault.
+constexpr uint32_t kMaxSetups = 32;
 
 // --- The writer ----------------------------------------------------------------
 struct Job {
@@ -616,6 +787,15 @@ struct Recorder {
     uint8_t events[8192];
     size_t eventBytes = 0;
     bool incompleteLogged = false;
+    // What the controller sent and what the characters did, in file form too:
+    // looked at up to `nextDetail`, as last written, at the frame of that.
+    int32_t nextDetail = 0;
+    ReplaySent sent;
+    ReplayState state;
+    int32_t sentFrame = 0, stateFrame = 0;
+    uint8_t sentEvents[4096], stateEvents[4096];
+    size_t sentBytes = 0, stateBytes = 0;
+    uint32_t setups = 0;
 };
 Recorder g_rec;
 // Set while a file is open, for the threads that are not the game's.
@@ -623,9 +803,58 @@ std::atomic<bool> g_active{false};
 uint8_t g_scratch[kScratchBytes];
 uint8_t g_crashScratch[kScratchBytes];
 
+// The frames before `end` that have not been looked at: where what the
+// controller sent stops or starts being the frame's input, and where a
+// character's state changes. Allocates nothing.
+void NoteDetails(const ReplayGame& game, int32_t end)
+{
+    for (; g_rec.nextDetail < end; ++g_rec.nextDetail) {
+        const int32_t frame = g_rec.nextDetail;
+        ReplaySent sent;
+        uint32_t input = 0;
+        if (Controller_GetReplaySent(frame, &input)) {
+            // The bits above an input's are Timestone's own (a skipped intro).
+            const uint32_t played = game.inputs[static_cast<size_t>(frame) * 2 + g_rec.header.localSide];
+            sent.kind = ((played ^ input) & 0xFFFFFF) ? ReplaySent::Other : ReplaySent::Same;
+            if (sent.kind == ReplaySent::Other) sent.input = input & 0xFFFFFF;
+        }
+        if (!(sent == g_rec.sent)) {
+            Out out = {g_rec.sentEvents + g_rec.sentBytes, sizeof(g_rec.sentEvents) - g_rec.sentBytes};
+            PutSent(out, g_rec.sentFrame, frame, sent, kPacked);
+            g_rec.sentBytes += out.size;
+            if (out.ok) g_rec.sent = sent; // else said with the next frame there is room for
+        }
+        ReplayState state;
+        if (Controller_GetReplayState(frame, &state) && !(state == g_rec.state)) {
+            Out out = {g_rec.stateEvents + g_rec.stateBytes,
+                       sizeof(g_rec.stateEvents) - g_rec.stateBytes};
+            PutState(out, g_rec.stateFrame, frame, g_rec.state, state, kPacked);
+            g_rec.stateBytes += out.size;
+            if (out.ok) g_rec.state = state;
+        }
+    }
+}
+
+// Bytes already in file form as a chunk of their own. False: no room.
+bool PutGathered(Out& out, uint8_t type, const uint8_t* bytes, size_t& count)
+{
+    const size_t before = out.size;
+    const size_t chunk = BeginChunk(out, type);
+    for (size_t i = 0; i < count; ++i) PutByte(out, bytes[i]);
+    EndChunk(out, chunk);
+    if (!out.ok) {
+        out.size = before;
+        out.ok = true;
+        return false;
+    }
+    count = 0;
+    return true;
+}
+
 // What the log holds past what was written, as chunks. False when `out` was
-// too small for all of it: write it out and call again.
-bool BuildPending(Out& out)
+// too small for all of it: write it out and call again. `all`: the game is
+// over, so also what is being gathered into larger chunks.
+bool BuildPending(Out& out, bool all)
 {
     const ReplayGame* game = Replay_FindGame(g_rec.game);
     if (!game) return true;
@@ -653,18 +882,17 @@ bool BuildPending(Out& out)
         }
         g_rec.nextCheck = game->checks.size();
     }
-    if (g_rec.eventBytes) {
-        const size_t before = out.size;
-        const size_t chunk = BeginChunk(out, REPLAY_CHUNK_ROLLBACK);
-        for (size_t i = 0; i < g_rec.eventBytes; ++i) PutByte(out, g_rec.events[i]);
-        EndChunk(out, chunk);
-        if (!out.ok) {
-            out.size = before;
-            out.ok = true;
-            return false;
-        }
-        g_rec.eventBytes = 0;
-    }
+    if (g_rec.eventBytes &&
+        !PutGathered(out, REPLAY_CHUNK_ROLLBACK, g_rec.events, g_rec.eventBytes))
+        return false;
+    NoteDetails(*game, all ? frames : frames - kDetailLag);
+    const size_t least = all ? 1 : kDetailBytes;
+    if (g_rec.sentBytes >= least &&
+        !PutGathered(out, REPLAY_CHUNK_SENT, g_rec.sentEvents, g_rec.sentBytes))
+        return false;
+    if (g_rec.stateBytes >= least &&
+        !PutGathered(out, REPLAY_CHUNK_STATE, g_rec.stateEvents, g_rec.stateBytes))
+        return false;
     return true;
 }
 
@@ -677,11 +905,11 @@ void QueueBytes(const Out& out)
     Push(std::move(job));
 }
 
-void QueuePending()
+void QueuePending(bool all)
 {
     for (bool done = false; !done;) {
         Out out = {g_scratch, sizeof(g_scratch)};
-        done = BuildPending(out);
+        done = BuildPending(out, all);
         if (!out.size) break; // nothing fits: never the case with these sizes
         QueueBytes(out);
     }
@@ -767,7 +995,7 @@ void FinishNow(bool crash, uint32_t code, uint64_t address)
         ReplayFileHeader& header = g_rec.header;
         for (bool done = false; !done;) {
             Out out = {g_crashScratch, sizeof(g_crashScratch)};
-            done = BuildPending(out);
+            done = BuildPending(out, true);
             if (!out.size) break;
             WriteAll(out.data, out.size);
         }
@@ -877,6 +1105,12 @@ void Replay_RecGameStart(uint32_t gameId)
     g_rec.nextCheck = 0;
     g_rec.eventBytes = 0;
     g_rec.incompleteLogged = false;
+    g_rec.nextDetail = 0;
+    g_rec.sent = {};
+    g_rec.state = {};
+    g_rec.sentFrame = g_rec.stateFrame = 0;
+    g_rec.sentBytes = g_rec.stateBytes = 0;
+    g_rec.setups = 0;
     ReplayFileHeader& header = g_rec.header;
     header = ReplayFileHeader{};
     memcpy(header.magic, "TSRP", 4);
@@ -935,7 +1169,7 @@ void Replay_RecPump()
         Replay_RecGameEnd(); // the log moved on without it
         return;
     }
-    if (game->Frames() - g_rec.nextFrame >= kFlushFrames) QueuePending();
+    if (game->Frames() - g_rec.nextFrame >= kFlushFrames) QueuePending(false);
 }
 
 void Replay_RecGameEnd()
@@ -943,7 +1177,7 @@ void Replay_RecGameEnd()
     if (!g_rec.game) return;
     // The crash or exit path may be finishing the file right now.
     if (!g_active.exchange(false)) return;
-    QueuePending();
+    QueuePending(true);
     ReplayFileHeader& header = g_rec.header;
     header.endReason = header.winner != kReplayNoWinner ? REPLAY_END_RESULT : REPLAY_END_ABANDONED;
     header.flags |= REPLAY_FLAG_ENDED;
@@ -961,6 +1195,20 @@ void Replay_RecGameEnd()
     HookLog("Replay: game %u closed after %d frames (%s)\n", g_rec.game, header.frames,
             header.endReason == REPLAY_END_RESULT ? "played to a result" : "no result");
     g_rec.game = 0;
+}
+
+bool Replay_IsRecording()
+{
+    return g_rec.game != 0;
+}
+
+void Replay_RecSetup(const ReplaySetup& setup)
+{
+    if (!g_rec.game || g_rec.setups >= kMaxSetups) return;
+    ++g_rec.setups;
+    Out out = {g_scratch, sizeof(g_scratch)};
+    PutSetup(out, setup, kPacked);
+    if (out.ok) QueueBytes(out);
 }
 
 void Replay_RecResult(int32_t winTeam)

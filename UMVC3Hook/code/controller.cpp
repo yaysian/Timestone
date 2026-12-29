@@ -19,6 +19,7 @@
 #include "framestepper.h"
 #include "frame_pacing.h"
 #include "input_drop_check.h"
+#include "environment_log.h"
 #include "frame_schedule.h"
 #include "gameplay_hooks.h"
 #include "spectate.h"
@@ -1581,6 +1582,10 @@ static void NotePadPairs(uint64_t pad)
     }
 }
 
+// The interface path of the DirectInput device each slot was last seen with, in
+// lower case. It can hold a serial number: for comparing only.
+static char g_padDevicePath[PAD_MAX_SLOTS][MAX_PATH] = {};
+
 extern "C" bool Pad_SlotIsXInputTwin(uint64_t pad, uint32_t slot)
 {
     struct Known {
@@ -1625,6 +1630,7 @@ extern "C" bool Pad_SlotIsXInputTwin(uint64_t pad, uint32_t slot)
             xinput = strstr(path, "ig_") != nullptr;
         }
         known[slot] = {device, xinput};
+        memcpy(g_padDevicePath[slot], path, sizeof(path));
         // A device that drops out is closed and found again a second later:
         // the same one coming back is not worth another line.
         static char loggedPath[PAD_MAX_SLOTS][MAX_PATH] = {};
@@ -1673,6 +1679,26 @@ static uint32_t ReadAllPadSlots(uint64_t pad)
         mergedInput |= input;
     }
     return ApplySOCD(mergedInput);
+}
+
+// The same slots as their devices stood at that poll, for the replay: with no
+// tap kept by the latch, opposite directions left together, and what the pause
+// menu keeps from the game.
+static uint32_t ReadAllPadSlotsAsSent(uint64_t pad)
+{
+    uint32_t mergedInput = 0;
+    for (uint32_t slot = 0; slot < PAD_MAX_SLOTS; ++slot) {
+        const uint64_t slotBase = pad + slot * PAD_SLOT_STRIDE;
+        if (!*(const uint8_t*)(slotBase + PAD_SLOT_ACTIVE) ||
+            !*(const uint8_t*)(slotBase + PAD_SLOT_DEVICE_KIND) ||
+            Pad_SlotIsXInputTwin(pad, slot))
+            continue;
+        uint32_t input = 0;
+        if (!InputLatch_AsRead(slot, &input))
+            input = *(const uint32_t*)(slotBase + PAD_SLOT_INPUT);
+        mergedInput |= input;
+    }
+    return mergedInput;
 }
 
 // The local player's pad through their own bindings, with the keyboard added.
@@ -2051,7 +2077,12 @@ static void NotePlayedAction(int32_t frame)
 }
 
 extern "C" void Controller_TakeBackBegin() { g_takeBack.first = -1; }
-extern "C" void Controller_TakeBackFrame(int32_t frame) { NotePlayedAction(frame); }
+static void NoteReplayState(int32_t frame);
+extern "C" void Controller_TakeBackFrame(int32_t frame)
+{
+    NotePlayedAction(frame);
+    NoteReplayState(frame);
+}
 
 extern "C" void Controller_TakeBackEnd(int32_t startFrame, int32_t endFrame)
 {
@@ -2087,8 +2118,236 @@ static void LogTakeBackSummary()
             g_takeBack.rollbacks, g_takeBack.changed, g_takeBack.wrongFrames, g_takeBack.presses);
 }
 
+// The keyboard's bindings, as sGameConfig (0x140251F10) reads them: a code per
+// action from the table in use, its key from the code, and the action's bits
+// from one of two fixed tables.
+static bool ReadKeyActions(uint8_t alternateMap,
+                           InputSuggestLogic::KeyAction keys[InputSuggestLogic::KeyActionCount])
+{
+    using GetInstanceFn = uint64_t(__fastcall*)();
+    const uint64_t config = ((GetInstanceFn)_addr(0x140001AB0))(); // sGameConfig::getInstance
+    if (!config) return false;
+    const uint32_t* custom = *(const uint32_t* const*)(config + 0x330);
+    const uint32_t* codes = custom ? custom
+        : (const uint32_t*)(config + (alternateMap ? 0x20C : 0x1BC));
+    const uint32_t* keyOfCode = (const uint32_t*)_addr(0x140CA6AC0);
+    const uint32_t* inputs = (const uint32_t*)_addr(alternateMap ? 0x140C9E490 : 0x140C9E440);
+    for (int action = 0; action < InputSuggestLogic::KeyActionCount; ++action) {
+        const uint32_t code = codes[action];
+        // Codes from 0x60 on are mouse buttons: not followed.
+        const uint32_t key = code > 0 && code < 0x60 ? keyOfCode[code] : 0;
+        keys[action] = {static_cast<uint8_t>(key < 256 ? key : 0), inputs[action]};
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// For the replay file (doc/replays.md, "For looking into eaten inputs"): what
+// the local controller sent for each frame, what both characters were doing at
+// the end of it, and which controllers and settings that was with. Everything
+// here only reads; replay.cpp takes a frame out once it is final.
+// ---------------------------------------------------------------------------
+static struct { int32_t frame; uint32_t input; } g_replaySent[RING_SIZE];        // frame + 1; 0: none
+static struct { int32_t frame; ReplayState state; } g_replayState[RING_SIZE]; // the same
+struct ReplaySetupKey {
+    uint64_t slots[PAD_MAX_SLOTS];
+    uint32_t controllers; // EnvironmentLog_ControllersVersion
+    int32_t delay;
+    uint32_t alternateMap;
+    bool operator==(const ReplaySetupKey&) const = default;
+};
+static ReplaySetupKey g_replaySetup;
+static bool g_replaySetupWritten = false;
+static uint32_t g_replayListings = 0; // asked for in this game
+
+static void WriteReplaySetup(uint64_t pad, uint32_t team, uint8_t alternateMap)
+{
+    static EnvControllers found;
+    EnvironmentLog_GetControllers(&found);
+    if (found.count > std::size(found.list)) found.count = std::size(found.list);
+    static ReplaySetup setup;
+    setup = {};
+    setup.frame = g_netFrameCount;
+    setup.delayFrames = static_cast<uint8_t>(g_delayFrames);
+    setup.sliceLateReads = InputLatch_SlicesLateReads();
+    setup.lateReadMs = static_cast<uint8_t>(InputLatch_StaleMs());
+    setup.alternateMap = alternateMap != 0;
+    for (uint32_t slot = 0; slot < PAD_MAX_SLOTS; ++slot) {
+        const uint64_t slotBase = pad + slot * PAD_SLOT_STRIDE;
+        const uint8_t kind = *(const uint8_t*)(slotBase + PAD_SLOT_DEVICE_KIND);
+        if (!*(const uint8_t*)(slotBase + PAD_SLOT_ACTIVE) || !kind) continue;
+        ReplayPad& entry = setup.pads[setup.padCount++];
+        entry.slot = static_cast<uint8_t>(slot);
+        entry.triggerThreshold = *(const uint8_t*)(slotBase + PAD_SLOT_TRIGGER_THRESHOLD);
+        entry.stickThreshold = *(const uint16_t*)(slotBase + PAD_SLOT_STICK_THRESHOLD);
+        const EnvController* device = nullptr;
+        bool wireless = false;
+        if (kind == 2) {
+            entry.api = ReplayPad::DirectInput;
+            entry.ignored = Pad_SlotIsXInputTwin(pad, slot); // fills in the path as well
+            for (uint32_t i = 0; i < found.count && !device; ++i)
+                if (g_padDevicePath[slot][0] && !strcmp(found.list[i].path, g_padDevicePath[slot]))
+                    device = &found.list[i];
+        } else {
+            entry.api = ReplayPad::XInput;
+            const uint32_t index = *(const uint32_t*)(slotBase + PAD_SLOT_DEVICE_INDEX);
+            const EnvXInputUser user = index < 4 ? found.users[index] : EnvXInputUser{};
+            entry.vendor = user.vendor;
+            entry.product = user.product;
+            wireless = user.wireless;
+            const EnvController* only = nullptr;
+            uint32_t candidates = 0;
+            for (uint32_t i = 0; i < found.count; ++i) {
+                if (!found.list[i].xinput) continue;
+                only = &found.list[i];
+                ++candidates;
+                if (!device && user.vendor && found.list[i].vendor == user.vendor &&
+                    found.list[i].product == user.product)
+                    device = &found.list[i];
+            }
+            // Windows gives some Xbox pads another product number on the HID
+            // side. With one XInput controller there is nothing to mix up.
+            if (!device && candidates == 1) device = only;
+        }
+        if (device) {
+            if (!entry.vendor) {
+                entry.vendor = device->vendor;
+                entry.product = device->product;
+            }
+            static_assert(sizeof(entry.name) == sizeof(device->name));
+            memcpy(entry.name, device->name, sizeof(entry.name));
+        }
+        entry.connection = device && device->bluetooth ? ReplayPad::Bluetooth
+            : wireless ? ReplayPad::Wireless
+            : device ? ReplayPad::Usb : ReplayPad::UnknownConnection;
+    }
+    static_assert(kReplayPadBits == InputSuggestLogic::RemapBits &&
+                  kReplayKeyActions == InputSuggestLogic::KeyActionCount);
+    for (int bit = 0; bit < kReplayPadBits; ++bit)
+        setup.padBindings[bit] = RemapLocalPad(team, 1u << bit, alternateMap);
+    InputSuggestLogic::KeyAction keys[InputSuggestLogic::KeyActionCount] = {};
+    ReadKeyActions(alternateMap, keys);
+    setup.keyCount = kReplayKeyActions;
+    for (int i = 0; i < kReplayKeyActions; ++i) setup.keys[i] = {keys[i].key, keys[i].input};
+    Replay_RecSetup(setup);
+}
+
+// With the frame's pad read, before its input is scheduled.
+static void NoteReplayRead(const LocalRead& read)
+{
+    if (!Replay_IsRecording()) return;
+    using GetInstanceFn = uint64_t(__fastcall*)();
+    const uint64_t pad = ((GetInstanceFn)_addr(ADDR_PAD_GET_INSTANCE))();
+    if (!pad) return;
+
+    // Where this read goes, unless an input is queued for that frame already
+    // (the delay went down): then the read is not used, and not noted.
+    const int32_t frame = g_netFrameCount + g_delayFrames;
+    const uint32_t idx = (uint32_t)frame % RING_SIZE;
+    if (g_scheduledLocalFrame[idx] != frame) {
+        const uint32_t sent = ReadAllPadSlotsAsSent(pad);
+        const uint32_t logical = sent == read.padRaw
+            ? read.padLogical : RemapLocalPad(read.team, sent, read.alternateMap);
+        g_replaySent[idx] = {frame + 1, logical | read.keyboard};
+    }
+
+    ReplaySetupKey key = {};
+    for (uint32_t slot = 0; slot < PAD_MAX_SLOTS; ++slot) {
+        const uint64_t slotBase = pad + slot * PAD_SLOT_STRIDE;
+        const uint8_t kind = *(const uint8_t*)(slotBase + PAD_SLOT_DEVICE_KIND);
+        if (!*(const uint8_t*)(slotBase + PAD_SLOT_ACTIVE) || !kind) continue;
+        const uint32_t index = *(const uint32_t*)(slotBase + PAD_SLOT_DEVICE_INDEX);
+        // An address has nothing above bit 47.
+        const uint64_t device = kind == 2 && index < 4
+            ? *(const uint64_t*)(pad + PAD_DIRECTINPUT_DEVICES + index * 8) : 0;
+        key.slots[slot] = device ^ (uint64_t)kind << 56 ^ (uint64_t)(index & 0x7F) << 49 ^
+            (uint64_t)(Pad_SlotIsXInputTwin(pad, slot) ? 1 : 0) << 48;
+    }
+    key.controllers = EnvironmentLog_ControllersVersion();
+    key.delay = g_delayFrames;
+    key.alternateMap = read.alternateMap;
+    if (g_replaySetupWritten && key == g_replaySetup) return;
+
+    // A controller that was not there when they were last listed (at the
+    // match's launch): asked again, on a thread, and written with the answer.
+    bool fresh = key.controllers == 0;
+    if (g_replaySetupWritten)
+        for (uint32_t slot = 0; slot < PAD_MAX_SLOTS; ++slot)
+            fresh |= key.slots[slot] && ((key.slots[slot] ^ g_replaySetup.slots[slot]) & ~(1ull << 48));
+    if (fresh && g_replayListings < 4) {
+        ++g_replayListings;
+        EnvironmentLog_Controllers();
+    }
+    g_replaySetup = key;
+    g_replaySetupWritten = true;
+    WriteReplaySetup(pad, read.team, read.alternateMap);
+}
+
+// The end of a frame, live or replayed: the last one to run is the one that stays.
+static void NoteReplayState(int32_t frame)
+{
+    if (frame < 0 || !Replay_IsRecording()) return;
+    using GetInstanceFn = uint64_t(__fastcall*)();
+    using GetActiveFn = uint64_t(__fastcall*)(uint64_t, int32_t);
+    const uint64_t sCharacter = ((GetInstanceFn)_addr(0x140001AA0))();
+    if (!sCharacter) return;
+    ReplayState state;
+    float x[2] = {};
+    bool both = true;
+    for (int team = 0; team < 2; ++team) {
+        // sCharacter__getActiveCharacter
+        const uint64_t chr = ((GetActiveFn)_addr(0x140004530))(sCharacter, team);
+        if (!chr) { both = false; continue; }
+        x[team] = *(const float*)(chr + 0x50);
+        state.member[team] = *(const int32_t*)(chr + 0x2DAC);
+        state.action[team] = *(const int32_t*)(chr + 0x1310);
+        // mAnmF and mPrgF: what the game's own command check takes for
+        // airborne (doc/command_matcher_states.md). mStiffDmg, mStiffGuard
+        // and mDmgSta: doc/uCharacter_gameplay_member_audit.md.
+        uint32_t& status = state.status[team];
+        if ((*(const uint32_t*)(chr + 0x14F4) & 0x20) || (*(const uint32_t*)(chr + 0x14F8) & 0x4))
+            status |= REPLAY_STATUS_AIRBORNE;
+        if (*(const float*)(chr + 0x4154) > 0.0f) status |= REPLAY_STATUS_HITSTUN;
+        if (*(const float*)(chr + 0x4158) > 0.0f) status |= REPLAY_STATUS_BLOCKSTUN;
+        status |= (*(const uint32_t*)(chr + 0x63B4) & 0xFFFF) << REPLAY_STATUS_DAMAGE_SHIFT;
+    }
+    if (both) {
+        state.p1OnLeft = x[0] <= x[1];
+    } else if (frame > 0) {
+        // Nobody to stand on the other side: as it was.
+        const auto& before = g_replayState[(uint32_t)(frame - 1) % RING_SIZE];
+        if (before.frame == frame) state.p1OnLeft = before.state.p1OnLeft;
+    }
+    g_replayState[(uint32_t)frame % RING_SIZE] = {frame + 1, state};
+}
+
+extern "C" bool Controller_GetReplaySent(int32_t frame, uint32_t* input)
+{
+    const auto& entry = g_replaySent[(uint32_t)frame % RING_SIZE];
+    if (frame < 0 || entry.frame != frame + 1) return false;
+    *input = entry.input;
+    return true;
+}
+
+extern "C" bool Controller_GetReplayState(int32_t frame, ReplayState* state)
+{
+    const auto& entry = g_replayState[(uint32_t)frame % RING_SIZE];
+    if (frame < 0 || entry.frame != frame + 1) return false;
+    *state = entry.state;
+    return true;
+}
+
+static void ResetReplayNotes()
+{
+    for (auto& entry : g_replaySent) entry.frame = 0;
+    for (auto& entry : g_replayState) entry.frame = 0;
+    g_replaySetupWritten = false;
+    g_replayListings = 0;
+}
+
 static void ResetTakeBack()
 {
+    ResetReplayNotes();
     g_takeBack = {0, 0, 0, 0, 0, -1, 0, 0};
     memset(g_playedActionFrame, 0, sizeof(g_playedActionFrame));
 }
@@ -3571,22 +3830,7 @@ static void PublishSuggestionFrame(int32_t frame, uint32_t team, uint32_t padInp
     suggest.logicalInput = padLogical | keyboardInput;
     suggest.keyboardInput = keyboardInput;
     memcpy(suggest.remap, remap, sizeof(remap));
-    // The keyboard's bindings, as sGameConfig (0x140251F10) reads them: a
-    // code per action from the table in use, its key from the code, and the
-    // action's bits from one of two fixed tables.
-    const uint64_t config = ((GetInstanceFn)_addr(0x140001AB0))(); // sGameConfig::getInstance
-    if (config) {
-        const uint32_t* custom = *(const uint32_t* const*)(config + 0x330);
-        const uint32_t* codes = custom ? custom
-            : (const uint32_t*)(config + (alternateMap ? 0x20C : 0x1BC));
-        const uint32_t* keyOfCode = (const uint32_t*)_addr(0x140CA6AC0);
-        const uint32_t* inputs = (const uint32_t*)_addr(alternateMap ? 0x140C9E490 : 0x140C9E440);
-        for (int action = 0; action < InputSuggestLogic::KeyActionCount; ++action) {
-            const uint32_t code = codes[action];
-            // Codes from 0x60 on are mouse buttons: not followed.
-            const uint32_t key = code > 0 && code < 0x60 ? keyOfCode[code] : 0;
-            suggest.keys[action] = {static_cast<uint8_t>(key < 256 ? key : 0), inputs[action]};
-        }
+    if (ReadKeyActions(alternateMap, suggest.keys)) {
         InputLatch_SetDirectionKeys(InputSuggestLogic::DirectionKeysOf(suggest.keys).key);
     }
     InputSuggest_PublishFrame(suggest);
@@ -3613,6 +3857,7 @@ extern "C" void Controller_OnFrameEnd()
     // earlier, or whose history changed since.
     PublishFrameInput(true);
     NotePlayedAction(g_netFrameCount);
+    NoteReplayState(g_netFrameCount);
     RecordSpectateFrames();
 
     ApplyScheduledRollbackIfReady();
@@ -3922,6 +4167,7 @@ static void CaptureLocalInputAtPadRead()
     LocalRead read;
     if (!ReadLocalParts(read))
         return;
+    NoteReplayRead(read);
     g_padCapture = {g_netFrameCount, read.padLogical | read.keyboard};
     g_localPending |= g_padCapture.input;
     PublishInputAtCapture(g_netFrameCount);
@@ -3993,6 +4239,7 @@ static void __fastcall hkpadPollAllSlots(uint64_t sPad)
     RollbackHookProfileScope profile(RollbackHookProfileId::PadPollAll);
     NoteReadOffset();
     InputSuggest_BeginPadRead();
+    InputLatch_BeginPoll();
     opadPollAllSlots(sPad);
     NotePadPairs(sPad);
     NotePadRead();

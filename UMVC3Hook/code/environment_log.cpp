@@ -573,11 +573,75 @@ void EnvironmentLog_Display(HWND window, unsigned width, unsigned height, bool w
 
 namespace {
 
+SRWLOCK g_controllersLock = SRWLOCK_INIT;
+EnvControllers g_controllers = {};
+volatile LONG g_controllersVersion = 0;
+
+void PublishControllers(EnvControllers& found)
+{
+    AcquireSRWLockExclusive(&g_controllersLock);
+    found.version = g_controllers.version + 1;
+    g_controllers = found;
+    InterlockedExchange(&g_controllersVersion, static_cast<LONG>(found.version));
+    ReleaseSRWLockExclusive(&g_controllersLock);
+}
+
+// A HID device over Bluetooth has the service it came by in its path: classic
+// HID, or HID over GATT.
+bool PathIsBluetooth(const char* lowerPath)
+{
+    return strstr(lowerPath, "{00001124-0000-1000-8000-00805f9b34fb}") ||
+           strstr(lowerPath, "{00001812-0000-1000-8000-00805f9b34fb}");
+}
+
+// The model's name, cut to fit without half a UTF-8 character at its end.
+template <size_t N>
+void CopyModel(char (&to)[N], const char* name)
+{
+    size_t length = strlen(name);
+    if (length >= N) {
+        length = N - 1;
+        while (length && (static_cast<unsigned char>(name[length]) & 0xC0) == 0x80) --length;
+    }
+    memcpy(to, name, length);
+    to[length] = '\0';
+}
+
+// Which controller each XInput user is. XInputGetCapabilitiesEx is not
+// documented; it is xinput1_4's ordinal 108, as SDL and others use it.
+void AskXInputUsers(EnvXInputUser (&users)[4])
+{
+    const HMODULE xinput = LoadLibraryExA("xinput1_4.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!xinput) return;
+    struct CapabilitiesEx {
+        uint8_t type, subType;
+        uint16_t flags;
+        uint8_t gamepad[12], vibration[4];
+        uint16_t vendor, product, version, unknown;
+        uint32_t unknown2;
+    };
+    static_assert(sizeof(CapabilitiesEx) == 32);
+    using GetCapabilitiesExFn = DWORD(WINAPI*)(DWORD, DWORD, DWORD, CapabilitiesEx*);
+    const auto get = reinterpret_cast<GetCapabilitiesExFn>(reinterpret_cast<void*>(
+        GetProcAddress(xinput, MAKEINTRESOURCEA(108))));
+    for (DWORD user = 0; get && user < 4; ++user) {
+        CapabilitiesEx caps[2] = {}; // room to spare: its size is not documented either
+        if (get(1, user, 0, caps) != ERROR_SUCCESS) continue;
+        // XINPUT_CAPS_WIRELESS
+        users[user] = {true, (caps[0].flags & 0x0002) != 0, caps[0].vendor, caps[0].product};
+    }
+    FreeLibrary(xinput);
+}
+
 DWORD WINAPI ControllersThread(void*)
 {
+    static EnvControllers seen; // one of these threads at a time
+    seen = {};
+    AskXInputUsers(seen.users);
     UINT count = 0;
     if (GetRawInputDeviceList(nullptr, &count, sizeof(RAWINPUTDEVICELIST)) != 0 || !count) {
         HookLog("Input: no input devices could be listed\n");
+        PublishControllers(seen);
         return 0;
     }
     static RAWINPUTDEVICELIST devices[128];
@@ -623,8 +687,19 @@ DWORD WINAPI ControllersThread(void*)
         HookLog("Input: controller \"%s\" %04lX:%04lX %s\n", name, info.hid.dwVendorId,
                 info.hid.dwProductId, xinput ? "XInput" : "DirectInput only");
         ++found;
+        if (seen.count < sizeof(seen.list) / sizeof(seen.list[0])) {
+            EnvController& entry = seen.list[seen.count++];
+            CopyModel(entry.name, name);
+            entry.vendor = static_cast<uint16_t>(info.hid.dwVendorId);
+            entry.product = static_cast<uint16_t>(info.hid.dwProductId);
+            entry.xinput = xinput;
+            snprintf(entry.path, sizeof(entry.path), "%s", path);
+            CharLowerBuffA(entry.path, static_cast<DWORD>(strlen(entry.path)));
+            entry.bluetooth = PathIsBluetooth(entry.path);
+        }
     }
     if (!found) HookLog("Input: no game controller is plugged in (keyboard only)\n");
+    PublishControllers(seen);
     if (hid) FreeLibrary(hid);
     return 0;
 }
@@ -639,6 +714,18 @@ DWORD WINAPI ControllersThreadEntry(void* argument)
 }
 
 } // namespace
+
+void EnvironmentLog_GetControllers(EnvControllers* out)
+{
+    AcquireSRWLockShared(&g_controllersLock);
+    *out = g_controllers;
+    ReleaseSRWLockShared(&g_controllersLock);
+}
+
+uint32_t EnvironmentLog_ControllersVersion()
+{
+    return static_cast<uint32_t>(g_controllersVersion);
+}
 
 void EnvironmentLog_Controllers()
 {

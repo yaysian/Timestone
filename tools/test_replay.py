@@ -2,6 +2,7 @@
 """Native checks for the replay file format: what is written reads back the same."""
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -12,13 +13,13 @@ def run_binary(binary, **options):
     """Runs a test program. Killed by a signal before it could say anything is
     the sanitizer failing to start (seen in sandboxes), not the test: again."""
     for attempt in range(4):
-        result = subprocess.run([str(binary)], stderr=subprocess.PIPE, text=True,
+        result = subprocess.run([str(binary)], stderr=subprocess.PIPE, text=options.get("text", True),
                                 **{k: v for k, v in options.items() if k != "text"}
                                 if "capture_output" not in options else {"stdout": subprocess.PIPE})
-        if result.returncode >= 0 or "Assertion" in result.stderr or attempt == 3:
+        if result.returncode >= 0 or "Assertion" in str(result.stderr) or attempt == 3:
             break
     if result.returncode != 0:
-        raise AssertionError(f"{binary} failed ({result.returncode}):\n{result.stderr[-2000:]}")
+        raise AssertionError(f"{binary} failed ({result.returncode}):\n{result.stderr[-2000:]!s}")
     return result
 CODE = ROOT / "UMVC3Hook/code"
 
@@ -198,6 +199,199 @@ int main() {
     Out small = {tiny, sizeof(tiny)};
     PutInputs(small, REPLAY_CHUNK_INPUTS, pairs.data(), 0, 60, true);
     assert(!small.ok && small.size <= sizeof(tiny));
+    return 0;
+}
+'''
+
+# What is saved about the recorder's controller and both characters.
+DETAILS = r'''
+int main() {
+    for (int packed = 0; packed < 2; ++packed) {
+        const bool p = packed != 0;
+        const std::vector<uint32_t> pairs = MakeInputs(600);
+        std::vector<uint8_t> file = MakeFile(p, pairs, 60);
+        std::vector<uint8_t> more(8192);
+        Out out = {more.data(), more.size()};
+
+        ReplaySetup setup;
+        setup.frame = 31;
+        setup.delayFrames = 3;
+        setup.sliceLateReads = true;
+        setup.lateReadMs = 25;
+        setup.padCount = 2;
+        setup.pads[0] = {0, ReplayPad::XInput, ReplayPad::Wireless, false, 0x045E, 0x02EA, 30, 7849, "Pad"};
+        setup.pads[1] = {2, ReplayPad::DirectInput, ReplayPad::Usb, true, 0x054C, 0x0CDA, 0, 0xFFFF, ""};
+        memset(setup.pads[0].name, 'n', sizeof(setup.pads[0].name) - 1); // as long as it gets
+        for (int i = 0; i < kReplayPadBits; ++i) setup.padBindings[i] = 1u << i;
+        setup.keyCount = kReplayKeyActions;
+        for (int i = 0; i < kReplayKeyActions; ++i) setup.keys[i] = {uint8_t(200 + i), 0x10u << i};
+        PutSetup(out, setup, p);
+
+        // Two chunks of each: the second goes on from the first.
+        const ReplaySentChange sent[] = {{31, {ReplaySent::Same, 0}}, {200, {ReplaySent::Other, 0}},
+                                         {201, {ReplaySent::Other, 0xA0}}, {202, {ReplaySent::Same, 0}},
+                                         {590, {ReplaySent::NotRead, 0}}};
+        int32_t last = 0;
+        size_t chunk = BeginChunk(out, REPLAY_CHUNK_SENT);
+        for (int i = 0; i < 5; ++i) {
+            if (i == 2) { EndChunk(out, chunk); chunk = BeginChunk(out, REPLAY_CHUNK_SENT); }
+            PutSent(out, last, sent[i].frame, sent[i].sent, p);
+        }
+        EndChunk(out, chunk);
+        assert(last == 590);
+
+        std::vector<ReplayStateChange> states(6);
+        states[0] = {1, {{2, 0}, {0, 300}, {0, 0}, true}};
+        states[1] = states[0]; states[1].frame = 90; states[1].state.p1OnLeft = false;
+        states[2] = states[1]; states[2].frame = 91; states[2].state.action[1] = 0x171;
+        states[3] = states[2]; states[3].frame = 400;
+        states[3].state.status[0] = REPLAY_STATUS_BLOCKSTUN | 7u << REPLAY_STATUS_DAMAGE_SHIFT;
+        states[4] = states[3]; states[4].frame = 401; states[4].state.member[0] = -1; states[4].state.action[0] = -1;
+        states[5] = {599, {{0, 1}, {2, 3}, {4, 5}, true}};
+        ReplayState before;
+        last = 0;
+        chunk = BeginChunk(out, REPLAY_CHUNK_STATE);
+        for (size_t i = 0; i < states.size(); ++i) {
+            if (i == 3) { EndChunk(out, chunk); chunk = BeginChunk(out, REPLAY_CHUNK_STATE); }
+            PutState(out, last, states[i].frame, before, states[i].state, p);
+            before = states[i].state;
+        }
+        EndChunk(out, chunk);
+        assert(out.ok);
+        const size_t whole = out.size;
+
+        // One that makes no sense costs its own kind from there on, not the replay.
+        chunk = BeginChunk(out, REPLAY_CHUNK_STATE);
+        PutNum(out, 0xFFFFFFFF, p);
+        PutByte(out, 0);
+        EndChunk(out, chunk);
+        chunk = BeginChunk(out, REPLAY_CHUNK_SETUP);
+        PutByte(out, 1);
+        EndChunk(out, chunk);
+        PutEnd(out, REPLAY_END_RESULT, 0, 600, p);
+        file.insert(file.end(), more.begin(), more.begin() + out.size);
+
+        ReplayFile read;
+        assert(Replay_Parse(file.data(), file.size(), &read));
+        assert(read.validBytes == file.size() && read.ended && read.inputs == pairs);
+        assert(read.sent.size() == 5 && read.states.size() == states.size() && read.setups.size() == 1);
+        for (int i = 0; i < 5; ++i)
+            assert(read.sent[i].frame == sent[i].frame && read.sent[i].sent == sent[i].sent);
+        for (size_t i = 0; i < states.size(); ++i)
+            assert(read.states[i].frame == states[i].frame && read.states[i].state == states[i].state);
+        const ReplaySetup& got = read.setups[0];
+        assert(got.frame == 31 && got.delayFrames == 3 && got.sliceLateReads && !got.alternateMap &&
+               got.lateReadMs == 25 && got.padCount == 2);
+        for (int i = 0; i < 2; ++i) {
+            const ReplayPad &a = got.pads[i], &b = setup.pads[i];
+            assert(a.slot == b.slot && a.api == b.api && a.connection == b.connection &&
+                   a.ignored == b.ignored && a.vendor == b.vendor && a.product == b.product &&
+                   a.triggerThreshold == b.triggerThreshold && a.stickThreshold == b.stickThreshold &&
+                   !strcmp(a.name, b.name));
+        }
+        for (int i = 0; i < kReplayPadBits; ++i) assert(got.padBindings[i] == 1u << i);
+        for (int i = 0; i < kReplayKeyActions; ++i)
+            assert(got.keys[i].key == 200 + i && got.keys[i].input == 0x10u << i);
+
+        // Any cut or damaged byte in them is read without harm.
+        for (size_t size = 0; size < whole; ++size)
+            for (int flip = 0; flip < 8; ++flip) {
+                std::vector<uint8_t> bad(file.begin(), file.begin() + (file.size() - out.size) + whole);
+                bad[file.size() - out.size + size] ^= uint8_t(1 << flip);
+                assert(Replay_Parse(bad.data(), bad.size(), &read) && read.inputs.size() >= pairs.size());
+            }
+    }
+    // No room: nothing half written, and the frame it counts from stays.
+    uint8_t tiny[3];
+    Out small = {tiny, sizeof(tiny)};
+    int32_t last = 5;
+    PutState(small, last, 9, ReplayState{}, {{1, 2}, {3, 4}, {5, 6}, false}, true);
+    assert(!small.ok && small.size == 0 && last == 5);
+    small.ok = true;
+    PutSent(small, last, 5000, {ReplaySent::Other, 0xFFFFF}, true);
+    assert(!small.ok && small.size == 0 && last == 5);
+    return 0;
+}
+'''
+
+# The recorder's own part: which frames it writes, against rings that answer
+# as controller.cpp's do.
+RECORDER = r'''
+constexpr int32_t kRing = 256;
+int32_t live = 0;
+std::vector<uint32_t> played;
+// The controller drops right for one frame at 500, sends both sides at 700-709.
+uint32_t SentAt(int32_t frame) {
+    if (frame == 500) return 0;
+    if (frame >= 700 && frame < 710) return 0xA0;
+    return played[size_t(frame) * 2 + 1];
+}
+ReplayState StateAt(int32_t frame) {
+    ReplayState state;
+    state.member[0] = 2; state.member[1] = frame < 900 ? 0 : 1;
+    state.action[0] = frame / 25; state.action[1] = frame / 40 % 7;
+    state.status[1] = frame % 300 > 280 ? uint32_t(REPLAY_STATUS_BLOCKSTUN) : 0u;
+    state.p1OnLeft = frame / 333 % 2 == 0;
+    return state;
+}
+extern "C" bool Controller_GetReplaySent(int32_t frame, uint32_t* input) {
+    if (frame <= 30 || frame <= live - kRing) return false;
+    *input = SentAt(frame);
+    return true;
+}
+extern "C" bool Controller_GetReplayState(int32_t frame, ReplayState* state) {
+    assert(frame <= live);
+    if (frame <= live - kRing) return false;
+    *state = StateAt(frame);
+    // Still open to a rollback: must not be taken while the game runs.
+    if (frame > live - ROLLBACK_WINDOW && !over) state->action[0] = 9999;
+    return true;
+}
+int main() {
+    constexpr int32_t kFrames = 3000;
+    played = MakeInputs(kFrames);
+    for (size_t i = 0; i < played.size(); ++i) if (i / 2 >= 495 && i / 2 < 505) played[i] = 0x20;
+    for (size_t i = 0; i < played.size(); ++i) if (i / 2 >= 700 && i / 2 < 710) played[i] = 0x80;
+    ReplayGame& game = Replay_PushGame(7, {});
+    g_rec.game = 7;
+    g_rec.header.localSide = 1;
+    std::vector<uint8_t> file(sizeof(ReplayFileHeader));
+    const ReplayFileHeader header = MakeHeader(true);
+    memcpy(file.data(), &header, sizeof(header));
+    const auto flush = [&](bool all) {
+        for (bool done = false; !done;) {
+            static uint8_t scratch[kScratchBytes];
+            Out out = {scratch, sizeof(scratch)};
+            done = BuildPending(out, all);
+            file.insert(file.end(), scratch, scratch + out.size);
+        }
+    };
+    for (live = 0; live < kFrames; ++live) {
+        game.inputs.push_back(played[size_t(live) * 2]);
+        game.inputs.push_back(played[size_t(live) * 2 + 1]);
+        if (game.Frames() - g_rec.nextFrame >= kFlushFrames) flush(false);
+    }
+    live = kFrames - 1;
+    over = true;
+    flush(true);
+    fwrite(file.data(), 1, file.size(), stdout);
+    ReplayFile read;
+    assert(Replay_Parse(file.data(), file.size(), &read));
+    assert(read.validBytes == file.size() && read.inputs == played);
+    // Held from its frame to the next, each frame reads back as it was.
+    size_t sent = 0, state = 0;
+    ReplaySent sentNow;
+    ReplayState stateNow;
+    for (int32_t frame = 0; frame < kFrames; ++frame) {
+        while (sent < read.sent.size() && read.sent[sent].frame == frame) sentNow = read.sent[sent++].sent;
+        while (state < read.states.size() && read.states[state].frame == frame) stateNow = read.states[state++].state;
+        assert(stateNow == StateAt(frame));
+        assert((sentNow.kind == ReplaySent::NotRead) == (frame <= 30));
+        const uint32_t input = sentNow.kind == ReplaySent::Other ? sentNow.input : played[size_t(frame) * 2 + 1];
+        if (frame > 30) assert(input == SentAt(frame));
+    }
+    // Read; the drop and its end; both sides and its end.
+    assert(sent == read.sent.size() && read.sent.size() == 5 && state == read.states.size());
     return 0;
 }
 '''
@@ -608,7 +802,7 @@ int main() {
 
 
 class ReplayFormatTest(unittest.TestCase):
-    def run_native(self, main):
+    def run_native(self, main, text=True):
         header = (CODE / "replay.h").read_text().replace("#pragma once", "")
         source = (CODE / "replay.cpp").read_text()
         begin, end = source.index("// [format-begin]"), source.index("// [format-end]")
@@ -621,7 +815,7 @@ class ReplayFormatTest(unittest.TestCase):
                  "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                  str(cpp), "-o", str(binary)],
                 check=True)
-            return run_binary(binary, capture_output=True, text=True).stdout
+            return run_binary(binary, capture_output=True, text=text).stdout
 
     def test_round_trip_packed_and_raw(self):
         raw, packed = map(int, self.run_native(ROUND_TRIP).split())
@@ -634,6 +828,38 @@ class ReplayFormatTest(unittest.TestCase):
 
     def test_unknown_tail_and_out_of_order_chunks(self):
         self.run_native(CHUNKS)
+
+    def test_controller_and_character_details(self):
+        self.run_native(DETAILS)
+
+    def test_recorder_writes_details_once_they_are_final(self):
+        source = (CODE / "replay.cpp").read_text()
+
+        def between(begin, end):
+            start = source.index(begin)
+            return source[start:source.index(end, start)]
+
+        # The recorder is Windows code but for these parts.
+        parts = ("#include <algorithm>\nconstexpr int ROLLBACK_WINDOW = 16;\nbool over = false;\n"
+                 'extern "C" bool Controller_GetReplaySent(int32_t frame, uint32_t* input);\n'
+                 'extern "C" bool Controller_GetReplayState(int32_t frame, ReplayState* state);\n' +
+                 between("// [log-begin]", "// [log-end]") +
+                 between("constexpr bool kPacked = true;", "// Replays kept.") +
+                 between("constexpr int32_t kDetailLag", "// Controllers plugged in and out") +
+                 between("struct Recorder {", "// Set while a file is open") +
+                 between("// The frames before `end`", "void QueueBytes("))
+        file = self.run_native(parts + RECORDER, text=False)
+        # The script that prints them reads the same file the same way.
+        sys.path.insert(0, str(ROOT / "tools"))
+        import replay_details
+        replay = replay_details.read(file)
+        self.assertEqual(len(replay["inputs"]), 3000)
+        said = {frame: text for frame, text in replay_details.lines(replay) if "controller" in text}
+        self.assertEqual(sorted(said), [31, 500, 501, 700, 710])
+        self.assertEqual(said[500], "controller SENT 5, played 5 M")
+        self.assertEqual(said[31], "controller: the same as played")
+        self.assertTrue(any("BLOCKSTUN" in text for _, text in replay_details.lines(replay)))
+        self.assertEqual(max(frame for frame, _ in replay["states"]), 2997)
 
 
 class ReplayPlaybackTest(unittest.TestCase):

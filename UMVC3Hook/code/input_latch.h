@@ -16,5 +16,13 @@ void InputLatch_Init();
 void InputLatch_Stop();
 // sPad::cnvX360Pad input, for the slot about to be decoded. Game thread only.
 void InputLatch_XInput(uint64_t slotBase, XInputState* state);
+// The slot's pad mask (doc/pad.md) as the device itself stood at the last poll:
+// without the taps the latch keeps, before anything clears or cleans it. False
+// when that poll read nothing from the slot. Game thread only.
+bool InputLatch_AsRead(uint32_t slot, uint32_t* mask);
+// Before the slots are polled.
+void InputLatch_BeginPoll();
+// Whether [Input] SliceLateReads is on.
+bool InputLatch_SlicesLateReads();
 // Starts the poller again if it is waiting for a device to be used. Any thread.
 void InputLatch_WakePoller();
