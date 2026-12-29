@@ -42,6 +42,7 @@
 #include "code/d3d9reset.h"
 #include "code/shader_constants.h"
 #include "code/d3d9ex.h"
+#include "code/method_hook.h"
 #include "code/frame_pacing.h"
 #include "code/mod_heap.h"
 #include "code/exception.h"
@@ -1206,6 +1207,11 @@ LRESULT __stdcall WndProc(const HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lPar
         }
     }
 
+    // F10 can be a hotkey. Windows would open the window's menu with it, and
+    // this thread, which Steam's callbacks run on, would wait in there.
+    if ((uMsg == WM_SYSKEYDOWN || uMsg == WM_SYSKEYUP) && wParam == VK_F10)
+        return 0;
+
     return CallWindowProc(oWndProc, hWnd, uMsg, wParam, lParam);
 }
 bool init = false;
@@ -1307,9 +1313,52 @@ void PrepareD3D9NativeCreate(HWND focusWindow, D3DPRESENT_PARAMETERS* parameters
 	PrepareD3D9PresentationParameters(parameters, "CreateDevice");
 }
 
+bool D3D9LogicalFullscreenRequested() { return g_borderlessPresentationRequested; }
+bool D3D9BorderlessOnly() { return g_serializeD3D9CreateDevice; }
+
+// The game opens its window where it last closed ([Window] MainX/MainY in its
+// config.ini) and never checks that a monitor is still there: with a second
+// monitor turned off since, only the taskbar button was to be seen
+// (2026-12-29). A window whose title bar can be reached is left alone.
+static void BringWindowOnScreen(HWND hwnd)
+{
+	RECT rect = {};
+	if (IsIconic(hwnd) || !GetWindowRect(hwnd, &rect))
+		return;
+	// The middle of the title bar, less its ends: a sliver at a monitor's
+	// edge is not enough to drag the window by.
+	const LONG titleY = rect.top + GetSystemMetrics(SM_CYFIXEDFRAME) +
+		GetSystemMetrics(SM_CYCAPTION) / 2;
+	const RECT title = { rect.left + 64, titleY, rect.right - 64, titleY + 1 };
+	if (MonitorFromRect(&title, MONITOR_DEFAULTTONULL))
+		return;
+
+	MONITORINFO info = { sizeof(info) };
+	if (!GetMonitorInfoA(MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY), &info))
+		return;
+	const RECT& work = info.rcWork;
+	const LONG width = rect.right - rect.left, height = rect.bottom - rect.top;
+	// One larger than the screen keeps its top left corner, and title bar, on it.
+	const LONG spareX = work.right - work.left - width, spareY = work.bottom - work.top - height;
+	const LONG x = work.left + (spareX > 0 ? spareX / 2 : 0);
+	const LONG y = work.top + (spareY > 0 ? spareY / 2 : 0);
+	const BOOL moved = SetWindowPos(hwnd, nullptr, x, y, 0, 0,
+		SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+	HookLog("D3D9: window was off screen at %ld,%ld size=%ldx%ld; %s %ld,%ld\n",
+		rect.left, rect.top, width, height, moved ? "moved to" : "could not move it to", x, y);
+}
+
+// After every graphics transition, the start-up one included.
 void ApplyD3D9BorderlessWindow()
 {
-	if (!g_borderlessPresentationRequested || !g_d3d9FocusWindow)
+	if (!g_d3d9FocusWindow)
+		return;
+	if (!g_borderlessPresentationRequested) {
+		BringWindowOnScreen(g_d3d9FocusWindow);
+		return;
+	}
+	// In fullscreen the window is Direct3D's to place.
+	if (D3D9Ex_Fullscreen())
 		return;
 
 	HMONITOR monitor = MonitorFromWindow(
@@ -1385,6 +1434,11 @@ static bool OverlayFrameDue()
 
 long __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice)
 {
+	// Another overlay's EndScene inside Present (Steam's). Ours is in the
+	// picture already; drawn again here, it came out at the monitor's size or
+	// the picture's by turns, and flickered (1600x900 on 1080p, 2026-12-29).
+	if (D3D9Ex_PresentingPicture())
+		return oEndScene(pDevice);
 	// The overlay below saves and restores device state behind the constant
 	// hooks; start the next frame's constants from scratch.
 	ShaderConstants_Forget();
@@ -1888,12 +1942,9 @@ static void InstallD3D9CreateDeviceHook(IDirect3D9* d3d9)
 		return;
 
 	if (!g_originalD3D9GetAdapterModeCount && vtable[6]) {
-		void* modeCountTarget = vtable[6];
-		MH_STATUS modeCountStatus = MH_CreateHook(
-			modeCountTarget, (LPVOID)&HookD3D9GetAdapterModeCount,
+		MH_STATUS modeCountStatus = MethodHook_Create(
+			vtable, 6, (LPVOID)&HookD3D9GetAdapterModeCount,
 			(LPVOID*)&g_originalD3D9GetAdapterModeCount);
-		if (modeCountStatus == MH_OK)
-			modeCountStatus = MH_EnableHook(modeCountTarget);
 		if (modeCountStatus != MH_OK && modeCountStatus != MH_ERROR_ENABLED) {
 			HookLog("D3D9: failed to hook IDirect3D9::GetAdapterModeCount (%d)\n",
 				modeCountStatus);
@@ -1903,18 +1954,11 @@ static void InstallD3D9CreateDeviceHook(IDirect3D9* d3d9)
 	if (g_originalD3D9CreateDevice || !vtable[16])
 		return;
 
-	void* target = vtable[16];
-	MH_STATUS status = MH_CreateHook(
-		target, (LPVOID)&HookD3D9CreateDevice,
+	MH_STATUS status = MethodHook_Create(
+		vtable, 16, (LPVOID)&HookD3D9CreateDevice,
 		(LPVOID*)&g_originalD3D9CreateDevice);
-	if (status != MH_OK) {
-		HookLog("D3D9: failed to hook IDirect3D9::CreateDevice (%d)\n", status);
-		return;
-	}
-
-	status = MH_EnableHook(target);
 	if (status != MH_OK && status != MH_ERROR_ENABLED) {
-		HookLog("D3D9: failed to enable IDirect3D9::CreateDevice (%d)\n", status);
+		HookLog("D3D9: failed to hook IDirect3D9::CreateDevice (%d)\n", status);
 		return;
 	}
 
@@ -1953,8 +1997,9 @@ static void InstallD3D9Hooks()
 	}
 	if (status != MH_OK && status != MH_ERROR_ALREADY_CREATED &&
 		status != MH_ERROR_ENABLED) {
+		// The probe below still reaches the interface's vtable, which is all
+		// the device hooks need (on ARM64EC the export can be Arm code).
 		HookLog("D3D9: failed to hook Direct3DCreate9 (%d)\n", status);
-		return;
 	}
 
 	// Install the COM method hook before the game creates its first device.

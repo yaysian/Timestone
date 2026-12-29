@@ -286,18 +286,19 @@ be committed.
 SETTINGS on the top menu, between TEAM SETUP and MAIN MENU. RESOLUTION
 opens a list of the display's modes (the same filter as the Esc menu's):
 moving through it changes nothing, confirm applies the one under the cursor
-and closes it. The other rows are each one of two values (NETWORK STATS: three), changed by
+and closes it. KEYBOARD SHORTCUTS opens a list too (below). The other rows are each one of two values (NETWORK STATS: three), changed by
 left, right or confirm and applied at once:
 
 | Row | Where it lives | Applied by |
 |---|---|---|
 | RESOLUTION | the game's `config.ini` | `D3D9Reset_SetResolution` |
-| FULLSCREEN | the game's `config.ini` | `D3D9Reset_SetFullscreen` |
+| DISPLAY MODE (windowed or borderless; `kFullscreenOffered` adds fullscreen) | the game's `config.ini` | `D3D9Reset_SetDisplayMode` |
 | VSYNC | `[Display] VSYNC_2` | `D3D9Reset_SetVsync` |
 | STEAM ROUTING | `[Network] SteamRelayOnly` | read at the next connection (`ConnectionOptions`) |
 | NETWORK STATS | `[FrameStepper] StatusHudMode` (0 off, 1 compact, 2 full) | `FrameStepper_SetStatusHudMode` |
 | SPECTATOR OVERLAY | `[Lobby] SpectatorOverlayLevel` (0 none, 1 compact, 2 full) | `LobbyFlow_SetSpectatorOverlay` |
 | SCORE DISPLAY | `[Lobby] ScoreDisplay` (on unless 0) | `LobbyFlow_SetScoreDisplay` |
+| KEYBOARD SHORTCUTS | `[Hotkeys]`, one virtual key code each | `Hotkey_Set` |
 
 SCORE DISPLAY is the set score a player has at the top centre of a room
 match ("FT3    0 - 0"; a first-to-1 has none). F4 flips it in a match. It is
@@ -308,6 +309,19 @@ battle HUD in two parts, the score ("0 - 0") at the top centre on
 out), and by the lobby's canvas on the character select, as one line under
 the status bar. It has no preview on the settings
 screen.
+
+KEYBOARD SHORTCUTS lists the keys players may move (`hotkeys.h`), each named as Windows
+names it, and RESET TO DEFAULTS. The game's key codes are a US keyboard's by
+place, so the name is asked for by scan code (`KeyboardInput_ScanCode`). The rest of these docs name the defaults:
+0, F3, F4, F11, F8, F9, `[`, `]` and P. Confirm on one waits for a key
+(`LobbyUi::WantsKey`): it comes from the game's own keyboard read, the one
+`KeyPressed` uses, not from the lobby's menu keys, so what is picked is what a
+match will see. The menu gets nothing else from the keyboard until that key is
+let go. A key another hotkey has is swapped with it. Esc, Enter, Space, the
+arrows, Alt and Win are refused, and no key is taken while Alt or Win is down
+(Alt+Tab). The debug keys (F1, F2, F5, F6, F7, F10) work only with
+`[Rollback] EnableSnapDumpWrites=1`, and a hotkey on one of them comes first
+(`DebugKeyPressed`).
 
 NETWORK STATS is the match's ping / delay / rollback readout, FULL, COMPACT
 or OFF, the same value F3 cycles in a match. Unset, it is COMPACT (it was

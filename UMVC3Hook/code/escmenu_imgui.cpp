@@ -4,6 +4,7 @@
 #include "escmenu_imgui.h"
 #include "replay.h"
 #include "framestepper.h"
+#include "hotkeys.h"
 #include "LaunchMenu.h"
 #include "LaunchMenu_settings.h"
 #include "lobby_flow.h"
@@ -149,9 +150,10 @@ void EscMenuImGui_Update()
     io.BackendFlags &= ~ImGuiBackendFlags_HasGamepad;
 
     // In a netplay match this is the pause menu: Esc or the pad's Start
-    // opens it. Offline the game's own pause menu keeps those, and F3 opens
-    // this one for its settings (not while the frame stepper is paused,
-    // where F3 advances a frame). The lobby and a match ending close it.
+    // opens it. Offline the game's own pause menu keeps those, and the
+    // network stats key (F3) opens this one for its settings (not while the
+    // frame stepper is paused, where F3 advances a frame). The lobby and a
+    // match ending close it.
     const bool lobby = LobbyFlow_IsLobbyVisible();
     const bool netplay = Netplay_IsActive() && !lobby;
     const bool offline = !Netplay_IsActive() && !lobby;
@@ -176,9 +178,10 @@ void EscMenuImGui_Update()
     }
 
     const bool toggle = selecting
-        ? KeyPressed(VK_F3) || (g_open && (KeyPressed(VK_ESCAPE) || padToggle))
+        ? Hotkey_Pressed(Hotkey::NetStats) || (g_open && (KeyPressed(VK_ESCAPE) || padToggle))
         : netplay ? (KeyPressed(VK_ESCAPE) || padToggle)
-        : (KeyPressed(VK_F3) && !FrameStepper_IsPaused()) ||
+        // Paused first: asking takes the press, and F3 is then the stepper's.
+        : (!FrameStepper_IsPaused() && Hotkey_Pressed(Hotkey::NetStats)) ||
           (g_open && padToggle); // not Esc: offline that is the game's own pause
     if (toggle) {
         if (g_open)
@@ -414,12 +417,17 @@ void EscMenuImGui_Draw()
     // Someone watching has no match of their own to restart or re-pick.
     const bool spectating = LobbyFlow_IsSpectating();
     if (!spectating) {
+        char label[64];
+        snprintf(label, sizeof(label), "Restart Match (%s)###Restart",
+                 Hotkey_Name(Hotkey::RestartMatch).text);
         if (FrameStepper_MidMatchChangesAllowed() &&
-            ImGui::Button("Restart Match (f11)", buttonSize) &&
+            ImGui::Button(label, buttonSize) &&
             FrameStepper_RequestMatchRestart())
             g_open = false;
+        snprintf(label, sizeof(label), "Character Select (%s)###CharacterSelect",
+                 Hotkey_Name(Hotkey::CharacterSelect).text);
         if (FrameStepper_MidMatchChangesAllowed() &&
-            ImGui::Button("Character Select (f8)", buttonSize) && ChrSelImGui_Open())
+            ImGui::Button(label, buttonSize) && ChrSelImGui_Open())
             g_open = false;
         const bool steamProfileAvailable = SteamLobby_HasPeerProfile();
         if (!steamProfileAvailable) ImGui::BeginDisabled();
@@ -516,12 +524,14 @@ void EscMenuImGui_DrawDisplaySettings()
     if (resolutionSaveFailed)
         ImGui::TextUnformatted("Could not save/apply resolution");
 
-    bool fullscreen = D3D9Reset_IsFullscreen();
-    static bool fullscreenSaveFailed = false;
-    if (ImGui::Checkbox("Fullscreen", &fullscreen))
-        fullscreenSaveFailed = !D3D9Reset_SetFullscreen(fullscreen);
-    if (fullscreenSaveFailed)
-        ImGui::TextUnformatted("Could not save/apply fullscreen.");
+    static const char* const displayModes[] = {"Windowed", "Borderless", "Fullscreen"};
+    int displayMode = static_cast<int>(D3D9Reset_GetDisplayMode());
+    static bool displayModeFailed = false;
+    ImGui::SetNextItemWidth(180.0f);
+    if (ImGui::Combo("Display mode", &displayMode, displayModes, D3D9Ex_FullscreenAvailable() ? 3 : 2))
+        displayModeFailed = !D3D9Reset_SetDisplayMode(static_cast<DisplayMode>(displayMode));
+    if (displayModeFailed)
+        ImGui::TextUnformatted("Could not save/apply the display mode.");
 
     bool vsync = IsLaunchVsyncEnabled();
     static bool vsyncSaveFailed = false;

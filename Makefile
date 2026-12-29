@@ -26,7 +26,7 @@ GIT_DIR := $(shell git rev-parse --git-dir 2>/dev/null)
 GIT_HEAD_REF := $(shell git symbolic-ref -q HEAD 2>/dev/null)
 # Git maintenance can move loose branch refs into packed-refs.
 GIT_COMMIT_DEPS := $(if $(GIT_DIR),$(wildcard $(GIT_DIR)/HEAD $(GIT_DIR)/packed-refs $(if $(GIT_HEAD_REF),$(GIT_DIR)/$(GIT_HEAD_REF))))
-VERSION    := 0.6.107
+VERSION    := 0.6.108
 VERSION_RC := $(shell printf '%s.0' '$(VERSION)' | tr . ,)
 
 SRCDIR    := UMVC3Hook
@@ -72,12 +72,14 @@ CPP_SRC   := \
 	$(SRCDIR)/code/d3d9reset.cpp \
 	$(SRCDIR)/code/shader_constants.cpp \
 	$(SRCDIR)/code/d3d9ex.cpp \
+	$(SRCDIR)/code/method_hook.cpp \
 	$(SRCDIR)/code/environment_log.cpp \
 	$(SRCDIR)/code/driver_vsync_check.cpp \
 	$(SRCDIR)/code/mod_heap.cpp \
 	$(SRCDIR)/code/frame_pacing.cpp \
 	$(SRCDIR)/code/frame_schedule.cpp \
 	$(SRCDIR)/code/framestepper.cpp \
+	$(SRCDIR)/code/hotkeys.cpp \
 	$(SRCDIR)/code/dtieditor.cpp \
 	$(SRCDIR)/code/trainingboot.cpp \
 	$(SRCDIR)/code/chrsel_imgui.cpp \
@@ -86,6 +88,7 @@ CPP_SRC   := \
 	$(SRCDIR)/code/chardata_check.cpp \
 	$(SRCDIR)/code/keyboard_input.cpp \
 	$(SRCDIR)/code/xinput_discovery.cpp \
+	$(SRCDIR)/code/dinput_hid_stringfix.cpp \
 	$(SRCDIR)/code/input_latch.cpp \
 	$(SRCDIR)/code/input_drop_check.cpp \
 	$(SRCDIR)/code/sanitize_log.cpp \
@@ -153,8 +156,7 @@ CPP_SRC   := \
 	$(SRCDIR)/imgui/imgui_impl_dx9.cpp \
 	$(SRCDIR)/imgui/imgui_impl_dx11.cpp \
 	$(SRCDIR)/imgui/imgui_impl_win32.cpp \
-	$(SRCDIR)/kiero/kiero.cpp \
-	$(SRCDIR)/utils/Patterns.cpp
+	$(SRCDIR)/kiero/kiero.cpp
 
 C_SRC     := \
 	$(SRCDIR)/third_party/stb_vorbis.c \
@@ -427,7 +429,7 @@ $(OBJDIR)/%.o: $(SRCDIR)/%.cpp
 
 # Recompile every object embedding UMVC3HOOK_GIT_COMMIT when HEAD or the
 # current branch advances; otherwise snapdumps and diagnostics keep a stale stamp.
-GIT_STAMPED_OBJS := $(addprefix $(OBJDIR)/code/,exception.o rollback_snapdump.o steam_lobby.o lag_diagnostics.o)
+GIT_STAMPED_OBJS := $(addprefix $(OBJDIR)/code/,exception.o rollback_snapdump.o steam_lobby.o lag_diagnostics.o xinput_discovery.o)
 $(GIT_STAMPED_OBJS): $(GIT_COMMIT_DEPS)
 
 # ---------- Compile C ----------

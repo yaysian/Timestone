@@ -3,6 +3,7 @@
 // identified.
 #include "../pch.h"
 #include "lobby_native.h"
+#include "keyboard_input.h"
 #include "lobby_ime.h"
 #include "lobby_avatar.h"
 #include "space_bg.h"
@@ -858,6 +859,9 @@ int g_backspaceFrames = 0;
 char g_typed[256] = {};
 char g_composing[256] = {}; // what an input method has not finished yet
 bool g_textWasActive = false;
+bool g_keyWasWanted = false;
+bool g_wantedPrevious[256] = {}; // keys down last frame, while one is wanted
+bool g_wantedKeyHeld = false; // the menu keys are not the menu's until let go
 bool g_imeKeysHeld = false; // keys of a finished composition are still down
 
 // Characters posted by the window procedure (single producer, single consumer).
@@ -1045,11 +1049,18 @@ void Native_EnsurePadSlotsActive()
     if (!pad) return;
     using Redetect = uint32_t(__fastcall*)(void*, uint32_t, uint32_t);
     static bool logged[4] = {};
+    // A DirectInput search (flag 0x10) is dear, and one that found nothing
+    // finds nothing for the slots above either: they look for XInput only, as
+    // in the game itself, where only the lowest empty slot searches. A pad
+    // plugged in later gets its search from xinput_discovery.cpp.
+    bool emptyBelow = false;
     for (uint32_t slot = 0; slot < 4; ++slot) {
         uint8_t* slotObject = static_cast<uint8_t*>(pad) + SPAD_SLOT_BASE + slot * SPAD_SLOT_STRIDE;
-        if (slotObject[SPAD_SLOT_ACTIVE]) continue;
-        Native<Redetect>(SPAD_REDETECT_SLOT)(pad, slot, 0x18);
-        if (slotObject[SPAD_SLOT_ACTIVE] && !logged[slot]) {
+        const bool wasActive = slotObject[SPAD_SLOT_ACTIVE];
+        if (!wasActive)
+            Native<Redetect>(SPAD_REDETECT_SLOT)(pad, slot, emptyBelow ? 0x08 : 0x18);
+        emptyBelow |= slotObject[SPAD_SLOT_ACTIVE] && !slotObject[SPAD_SLOT_KIND];
+        if (!wasActive && slotObject[SPAD_SLOT_ACTIVE] && !logged[slot]) {
             logged[slot] = true;
             HookLog("LobbyNative: pad slot %u activated (kind=%u)\n", slot, slotObject[SPAD_SLOT_KIND]);
         }
@@ -1411,7 +1422,31 @@ void Native_OnChar(uint32_t utf16)
     g_charHead.store(head + 1, std::memory_order_release);
 }
 
-void Native_ReadInput(Input& input, bool textActive)
+// The key that goes down while one is wanted, from the reads the hotkeys
+// themselves are taken from: what is picked is then what they will see.
+int ReadWantedKey(bool keyWanted, bool foreground)
+{
+    bool held[256];
+    if (!keyWanted || !KeyboardInput_Held(held)) {
+        g_keyWasWanted = g_keyWasWanted && keyWanted;
+        return 0;
+    }
+    int key = 0;
+    // With Alt or Win down it is a shortcut of Windows' (Alt+Tab, Alt+F4).
+    const bool shortcut = held[VK_LMENU] || held[VK_RMENU] || held[VK_LWIN] || held[VK_RWIN];
+    if (g_keyWasWanted && foreground && !shortcut) {
+        for (int vk = VK_BACK; vk < 0xFF && !key; ++vk) {
+            // Shift, Ctrl and Alt are their left and right keys.
+            if (vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU) continue;
+            if (held[vk] && !g_wantedPrevious[vk]) key = vk;
+        }
+    }
+    g_keyWasWanted = true;
+    memcpy(g_wantedPrevious, held, sizeof(held));
+    return key;
+}
+
+void Native_ReadInput(Input& input, bool textActive, bool keyWanted)
 {
     input = {};
     const bool foreground = IsGameForeground();
@@ -1477,7 +1512,15 @@ void Native_ReadInput(Input& input, bool textActive)
     g_hasLobbyPad = nativeDevice || g_fallbackUsers != 0;
     if (!foreground) padHeld = 0;
 
-    const KeyState keys = foreground && !g_imeKeysHeld ? ReadKeyboard(textActive) : KeyState{};
+    KeyState keys = foreground && !g_imeKeysHeld ? ReadKeyboard(textActive) : KeyState{};
+    // The key picked may be one the menus use (B goes back): it is the menu's
+    // again once let go.
+    input.key = ReadWantedKey(keyWanted, foreground);
+    if (keyWanted) g_wantedKeyHeld = true;
+    else if (g_wantedKeyHeld)
+        g_wantedKeyHeld = keys.up || keys.down || keys.left || keys.right || keys.confirm ||
+                          keys.cancel || keys.x || keys.y || keys.menu || keys.spectate;
+    if (g_wantedKeyHeld) keys = KeyState{};
 
     // Logical held bits.
     enum : uint32_t {

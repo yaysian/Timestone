@@ -4,6 +4,7 @@
 #include "../pch.h"
 #include "../IniSafe.h"
 #include "framestepper.h"
+#include "hotkeys.h"
 #include "rollback_unit.h"
 #include "lag_diagnostics.h"
 #include "escmenu_imgui.h"
@@ -984,14 +985,11 @@ static void __fastcall HookedMove(void* sMvc3Main)
             *(uint32_t*)(sReplay + 0x58) = g_restartRoundSeed;
         }
         if (sAction && !fullRosterTransition) {
-            // Follow the native rematch path. Phase 12 retires the previous
-            // camera, stage, shot, effect, and sUnit entries before returning
-            // to phase 2; jumping straight to phase 2 leaves stale unit nodes.
+            // Offline with the same roster (ChrSelImGui_ApplyRestart): the
+            // training mode's own reset, which leaves the mode, stage, teams
+            // and training settings alone.
             using SetRestartModeFn = void(__fastcall*)(uint64_t, int32_t);
-            using SetNextStepFn = void(__fastcall*)(uint64_t, int32_t);
-            ((SetRestartModeFn)_addr(0x14000AF90))(sAction, 1);
-            ((SetNextStepFn)_addr(0x14000AE00))(sAction, 12);
-            g_nativeRestartTransitionPending = restartNetplay;
+            ((SetRestartModeFn)_addr(0x14000AF90))(sAction, 3);
         }
         else if (fullRosterTransition) {
             g_nativeRestartTransitionPending = restartNetplay;
@@ -1759,7 +1757,7 @@ bool KeyDown(int vk)
         (g_processKeyboardState[vk] & 0x80) != 0;
 }
 
-static bool DebugControlsDisabledForNetplay()
+bool FrameStepper_DebugControlsDisabled()
 {
     // A lobby test build plays both sides on one machine: its matches keep
     // the debug keys, as dual training does.
@@ -1774,13 +1772,17 @@ bool KeyPressed(int vk)
         return false;
 
     g_processKeyboardPressed[vk] = false;
-
-    const bool debugKey = vk == VK_F1 || vk == VK_F5 || vk == VK_F6 ||
-                          vk == VK_F7 || vk == VK_F10;
-    if (debugKey && DebugControlsDisabledForNetplay())
-        return false;
-
     return true;
+}
+
+bool DebugKeyPressed(int vk)
+{
+#if ROLLBACK_SNAPDUMP_ENABLED
+    return SnapDump_WritesEnabled() && !Hotkey_Uses(vk) && KeyPressed(vk);
+#else
+    (void)vk;
+    return false;
+#endif
 }
 
 static void UnpauseFrameStepper()
@@ -1799,7 +1801,7 @@ static void ToggleFrameStepperPause()
     {
         UnpauseFrameStepper();
     }
-    else if (!DebugControlsDisabledForNetplay())
+    else if (!FrameStepper_DebugControlsDisabled())
     {
         isPaused = true;
         frameCounter = 0;
@@ -1919,7 +1921,7 @@ void FrameStepper_Process()
             HookLog("AutoTestSuite: command-line suite started after synchronized training readiness\n");
         }
     }
-    if (KeyPressed(VK_F10))
+    if (DebugKeyPressed(VK_F10) && !FrameStepper_DebugControlsDisabled())
     {
         const int32_t frame = Controller_GetNetFrameCount();
 #if ROLLBACK_SNAPDUMP_ENABLED
@@ -1957,7 +1959,7 @@ void FrameStepper_Process()
 #endif
     }
 
-    if (IsPastIntroStep() && KeyPressed(VK_F11)) {
+    if (IsPastIntroStep() && Hotkey_Pressed(Hotkey::RestartMatch)) {
         // The desync screen's restart stays: it is the way out of a desync.
         const bool desyncWait = isPaused && g_desyncDetected;
         if ((desyncWait || FrameStepper_MidMatchChangesAllowed()) &&
@@ -1965,7 +1967,7 @@ void FrameStepper_Process()
             g_desyncDetected = false;
             g_desyncSeen = true;
             UnpauseFrameStepper();
-            HookLog("FrameStepper: F11 applied immediate restart from desync wait screen\n");
+            HookLog("FrameStepper: the restart key applied immediate restart from desync wait screen\n");
         }
     }
 
@@ -2006,28 +2008,28 @@ void FrameStepper_Process()
     // sides can adjust them mid-match. A spectator has no settings to adjust.
     if (Spectate_IsViewing())
     {
-        // F3 is the HUD key for players; watching, it steps the overlay down.
-        if (KeyPressed(VK_F3))
+        // The stats key is the HUD's for players; watching, it steps the overlay down.
+        if (Hotkey_Pressed(Hotkey::NetStats))
             LobbyFlow_CycleSpectatorOverlay();
     }
     if (Netplay_IsActive() && !Spectate_IsViewing())
     {
-        // F4 shows or hides the set score of a room match.
-        if (KeyPressed(VK_F4) && LobbyFlow_InRoomMatch())
+        // Shows or hides the set score of a room match.
+        if (Hotkey_Pressed(Hotkey::ScoreDisplay) && LobbyFlow_InRoomMatch())
             LobbyFlow_SetScoreDisplay(!LobbyFlow_GetScoreDisplay());
-        // (On the character select F3 is the pause menu's key.)
-        if (KeyPressed(VK_F3) && !LobbyFlow_PlayerInCharSelect())
+        // (On the character select this is the pause menu's key.)
+        if (Hotkey_Pressed(Hotkey::NetStats) && !LobbyFlow_PlayerInCharSelect())
         {
             g_statusHudMode = (g_statusHudMode + 2) % 3;
             SaveStatusHudMode();
         }
         const bool settingsHotkeysEnabled = g_hWnd &&
             GetForegroundWindow() == g_hWnd && !IsIconic(g_hWnd);
-        if (KeyPressed(VK_OEM_4) && settingsHotkeysEnabled)  // [ = decrease delay
+        if (Hotkey_Pressed(Hotkey::DelayDown) && settingsHotkeysEnabled)
         {
             AdjustNetplayDelay(-1);
         }
-        if (KeyPressed(VK_OEM_6) && settingsHotkeysEnabled)  // ] = increase delay
+        if (Hotkey_Pressed(Hotkey::DelayUp) && settingsHotkeysEnabled)
         {
             AdjustNetplayDelay(1);
         }
@@ -2080,10 +2082,10 @@ void FrameStepper_Process()
         Rollback_ProcessDesyncDelay(desyncProcessFrame);
 
     // --- Desync auto-pause (works in any mode). ---
-    // P always performs the complete frame-stepper unpause action. If a desync
+    // The unpause key always performs the complete frame-stepper unpause action. If a desync
     // alert exists, it also dismisses and synchronizes that alert.
     bool desyncActive = g_desyncDetected || g_desyncSeen;
-    const bool pPressed = KeyPressed('P');
+    const bool pPressed = Hotkey_Pressed(Hotkey::Unpause);
     if (pPressed)
     {
         UnpauseFrameStepper();
@@ -2111,8 +2113,8 @@ void FrameStepper_Process()
         // P remains available globally to leave a paused state.
         return;
     }
-    // Toggle pause
-    if (KeyPressed(KEY_PAUSE))
+    // Toggle pause (which refuses in netplay itself: it still unpauses there)
+    if (DebugKeyPressed(KEY_PAUSE))
         ToggleFrameStepperPause();
 
     // Advance one frame while paused
@@ -2129,16 +2131,17 @@ void FrameStepper_Process()
         auto sReplay = *(uint64_t*)_addr(0x140d4d9d8);
         int32_t curFrame = sReplay ? *(int32_t*)(sReplay + 0x54) : 0;
 
-        if (KeyPressed(VK_F5)) {
+        const bool allowed = !FrameStepper_DebugControlsDisabled();
+        if (DebugKeyPressed(VK_F5) && allowed) {
             Rollback_SaveSnapshot(curFrame);
             lastSaveFrame = curFrame;
             HookLog("Rollback: saved snapshot at game frame %d\n", curFrame);
         }
-        if (KeyPressed(VK_F6)) {
+        if (DebugKeyPressed(VK_F6) && allowed) {
             g_restoreRequestedFrame = lastSaveFrame;
             HookLog("Rollback: requesting restore to frame %d (deferred to frame boundary)\n", lastSaveFrame);
         }
-        if (KeyPressed(VK_F7)) {
+        if (DebugKeyPressed(VK_F7) && allowed) {
             g_f7State = 1;
             g_f7StartFrame = curFrame;
             g_f7Remaining = 8;
@@ -2490,7 +2493,8 @@ void FrameStepper_Draw()
                 "Autotest continuing without pause");
         } else if (g_desyncDetected) {
             ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.4f, 1.0f),
-                "Press P to unpause or F11 for match restart");
+                "Press %s to unpause or %s for match restart",
+                Hotkey_Name(Hotkey::Unpause).text, Hotkey_Name(Hotkey::RestartMatch).text);
         } else {
             ImGui::TextColored(ImVec4(0.6f, 0.6f, 0.6f, 1.0f),
                 ":(");
@@ -2544,7 +2548,7 @@ void FrameStepper_DrawAutoTest()
     static int playerIndex = 0;
     static bool facingLeft = false;
 
-    const bool pauseDisabled = !isPaused && DebugControlsDisabledForNetplay();
+    const bool pauseDisabled = !isPaused && FrameStepper_DebugControlsDisabled();
     if (pauseDisabled) ImGui::BeginDisabled();
     if (ImGui::SmallButton(isPaused ? "Unpause (F2)" : "Pause (F2)"))
         ToggleFrameStepperPause();

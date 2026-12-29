@@ -8,6 +8,7 @@
 #include "assist_names.h"
 #include "chr_colors.h"
 #include "framestepper.h"
+#include "hotkeys.h"
 #include "mk10utils.h"
 #include "netplay.h"
 #include "savedata.h"
@@ -974,15 +975,15 @@ void ChrSelImGui_Update()
     // A room match goes to the game's own character select, shared by both
     // players; this selector and its randomizer are for matches outside one.
     if (LobbyFlow_InRoomMatch()) {
-        if (KeyPressed(VK_F8))
+        if (Hotkey_Pressed(Hotkey::CharacterSelect))
             FrameStepper_RequestSelectRestart();
         return;
     }
 
-    if (KeyPressed(VK_F8) && !g_open)
+    if (Hotkey_Pressed(Hotkey::CharacterSelect) && !g_open)
         RequestOpen();
 
-    if (KeyPressed(VK_F9))
+    if (Hotkey_Pressed(Hotkey::RandomTeams))
         BeginRandomizeAndRestart();
 }
 
@@ -1086,6 +1087,10 @@ bool ChrSelImGui_ApplyRestart(int32_t targetFrame)
         HookLog("ChrSelImGui: spectator restart queued at frame %d\n", targetFrame);
         return true;
     }
+    // Offline with no new roster: the training mode's reset (FrameStepper),
+    // which leaves the mode, stage, teams and training settings alone.
+    if (!g_pendingRoster && !Netplay_IsActive())
+        return true;
     RosterConfig restartRoster = {};
     if (g_pendingRoster) {
         if (targetFrame != g_pendingTargetFrame ||
