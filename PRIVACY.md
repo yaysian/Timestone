@@ -20,7 +20,9 @@ it was left, restarted or disconnected). To see exactly what was sent, open
 `Timestone.sanitized.log` in the game folder. The replay of a desynced or
 crashed game is the file kept in `TimestoneReplays` (its name ends in
 `_DESYNC` or `_CRASH`) with both player names blanked: the teams and stage,
-both players' button inputs, and the rollbacks and checksums of your side. Each upload carries a random ID
+both players' button inputs, what both characters were doing, and of your side
+the rollbacks, the checksums, what your controller sent, its model and how it is
+connected, and your input settings. Each upload carries a random ID
 (`[Diagnostics] InstallId` in `Timestone.ini`).
 
 **Who.** Only the mod's developers can read uploads. They are used to fix
